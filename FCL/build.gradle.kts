@@ -44,7 +44,11 @@ android {
     }
     val pwd = System.getenv("FCL_KEYSTORE_PASSWORD") ?: localProperty?.getProperty("pwd")
     val curseApiKey = System.getenv("CURSE_API_KEY") ?: localProperty?.getProperty("curse.api.key")
-    val oauthApiKey = System.getenv("OAUTH_API_KEY") ?: localProperty?.getProperty("oauth.api.key")
+    // 公共客户端 ID（微软 Minecraft 启动器）：设备码流程可用，但属于借用第三方应用身份。
+    // 有了自己的 Entra 应用后，把它塞进 local.properties 的 oauth.api.key 或环境变量即可覆盖。
+    val oauthApiKey = System.getenv("OAUTH_API_KEY")
+        ?: localProperty?.getProperty("oauth.api.key")
+        ?: "00000000402b5328"
     // 命令行 -Darch 优先；local.properties 仅在命令行未指定时生效
     if (System.getProperty("arch") == null && localProperty != null && localProperty.getProperty(
             "arch",

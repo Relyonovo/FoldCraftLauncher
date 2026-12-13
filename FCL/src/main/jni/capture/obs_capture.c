@@ -95,6 +95,10 @@ static int g_connect_fail_logged;
 static cap_read_pixels_fn p_read_pixels;
 static cap_pixel_store_fn p_pixel_store;
 static cap_get_int_fn p_get_int;
+typedef cap_gl_enum_t (*cap_get_error_fn)(void);
+static cap_get_error_fn p_get_error;
+
+static int g_probe_count;
 
 static uint64_t now_ns(void)
 {
@@ -198,6 +202,8 @@ static int load_gl(void)
 		}
 	}
 
+	p_get_error = (cap_get_error_fn)dlsym(handle, "glGetError");
+
 	if (p_read_pixels == NULL || p_pixel_store == NULL || p_get_int == NULL) {
 		g_gl_state = -1;
 		cap_log("[obs_capture] GL 入口缺失：read=%p store=%p get=%p", (void *)p_read_pixels,
@@ -267,6 +273,47 @@ void obs_capture_note_renderer(int renderer)
 		renderer);
 }
 
+/* 读一帧并统计非零字节与 GL 错误，用于判断“读到的是不是黑屏”。 */
+static void probe_frame(const char *tag)
+{
+	if (g_probe_count >= 5 || p_read_pixels == NULL)
+		return;
+
+	cap_gl_int_t viewport[4] = {0, 0, 0, 0};
+	p_get_int(CAP_GL_VIEWPORT, viewport);
+	const int w = (int)viewport[2];
+	const int h = (int)viewport[3];
+	if (w <= 0 || h <= 0)
+		return;
+
+	const size_t bytes = (size_t)w * (size_t)h * 4u;
+	if (!ensure_capacity(&g_read_buf, &g_read_cap, bytes))
+		return;
+
+	p_pixel_store(CAP_GL_PACK_ALIGNMENT, 1);
+	p_read_pixels(0, 0, (cap_gl_sizei_t)w, (cap_gl_sizei_t)h, CAP_GL_RGBA, CAP_GL_UNSIGNED_BYTE,
+		      g_read_buf);
+	const unsigned int err = p_get_error ? (unsigned int)p_get_error() : 0u;
+
+	size_t nonzero = 0;
+	for (size_t i = 0; i < bytes; i += 4096)
+		if (g_read_buf[i] != 0)
+			nonzero++;
+
+	cap_log("[obs_capture] %s 探测 %dx%d glErr=0x%x 非零采样=%zu/%zu", tag, w, h, err, nonzero,
+		bytes / 4096);
+	g_probe_count++;
+}
+
+void obs_capture_probe_after(void)
+{
+	if (g_fd < 0)
+		return;
+	if (!load_gl())
+		return;
+	probe_frame("swap 后");
+}
+
 void obs_capture_on_swap(void)
 {
 	static int entered;
@@ -279,6 +326,9 @@ void obs_capture_on_swap(void)
 		return;
 	if (!load_gl())
 		return;
+
+	if (g_probe_count < 5)
+		probe_frame("swap 前");
 
 	const uint64_t now = now_ns();
 	if (now - g_last_send_ns < 1000000000ull / OBS_CAP_MAX_FPS)

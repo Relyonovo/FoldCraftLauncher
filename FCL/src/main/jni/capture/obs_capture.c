@@ -159,21 +159,49 @@ static int load_gl(void)
 	if (g_gl_state < 0)
 		return 0;
 
-	void *handle = dlopen("libGLESv2.so", RTLD_LAZY | RTLD_NOLOAD);
-	if (handle == NULL)
-		handle = dlopen("libGLESv2.so", RTLD_LAZY);
+	/* Zink/VirGL 下进程内实际加载的 GL 库可能与系统 libGLESv2 不同，逐个试。 */
+	static const char *candidates[] = {"libGLESv2.so", "libGLESv3.so", "libGLESv2_adreno.so",
+					   "libGLES_mali.so", NULL};
+	void *handle = NULL;
+	for (int i = 0; candidates[i] != NULL && handle == NULL; i++) {
+		handle = dlopen(candidates[i], RTLD_LAZY | RTLD_NOLOAD);
+		if (handle == NULL)
+			handle = dlopen(candidates[i], RTLD_LAZY);
+		if (handle != NULL) {
+			cap_log("[obs_capture] GL 库：%s", candidates[i]);
+			break;
+		}
+	}
 	if (handle == NULL) {
 		g_gl_state = -1;
-		__android_log_print(ANDROID_LOG_ERROR, TAG, "无法加载 libGLESv2.so: %s", dlerror());
+		cap_log("[obs_capture] 无法加载任何 GLES 库：%s", dlerror());
 		return 0;
 	}
 
 	p_read_pixels = (cap_read_pixels_fn)dlsym(handle, "glReadPixels");
 	p_pixel_store = (cap_pixel_store_fn)dlsym(handle, "glPixelStorei");
 	p_get_int = (cap_get_int_fn)dlsym(handle, "glGetIntegerv");
+
+	/* 再兜一层：经 eglGetProcAddress 取入口（部分驱动只从这里暴露）。 */
+	if (p_read_pixels == NULL || p_pixel_store == NULL || p_get_int == NULL) {
+		void *egl = dlopen("libEGL.so", RTLD_LAZY);
+		if (egl != NULL) {
+			void *(*get_proc)(const char *) = (void *(*)(const char *))dlsym(egl, "eglGetProcAddress");
+			if (get_proc != NULL) {
+				if (p_read_pixels == NULL)
+					p_read_pixels = (cap_read_pixels_fn)get_proc("glReadPixels");
+				if (p_pixel_store == NULL)
+					p_pixel_store = (cap_pixel_store_fn)get_proc("glPixelStorei");
+				if (p_get_int == NULL)
+					p_get_int = (cap_get_int_fn)get_proc("glGetIntegerv");
+			}
+		}
+	}
+
 	if (p_read_pixels == NULL || p_pixel_store == NULL || p_get_int == NULL) {
 		g_gl_state = -1;
-		__android_log_print(ANDROID_LOG_ERROR, TAG, "libGLESv2.so 缺少所需入口");
+		cap_log("[obs_capture] GL 入口缺失：read=%p store=%p get=%p", (void *)p_read_pixels,
+			(void *)p_pixel_store, (void *)p_get_int);
 		return 0;
 	}
 
@@ -260,13 +288,15 @@ void obs_capture_on_swap(void)
 	p_get_int(CAP_GL_VIEWPORT, viewport);
 	const int sw = (int)viewport[2];
 	const int sh = (int)viewport[3];
-	if (sw <= 0 || sh <= 0 || sw > OBS_CAP_MAX_W || sh > OBS_CAP_MAX_H)
-		return;
 
 	if (!g_logged_viewport) {
-		cap_log("[obs_capture] 首帧视口 %dx%d", sw, sh);
+		cap_log("[obs_capture] 视口 %dx%d（上限按内存 %d MB 计）", sw, sh, 64);
 		g_logged_viewport = 1;
 	}
+	if (sw <= 0 || sh <= 0)
+		return;
+	if ((long long)sw * (long long)sh * 4LL > 64LL * 1024 * 1024)
+		return;
 
 	const size_t read_bytes = (size_t)sw * (size_t)sh * 4u;
 	if (!ensure_capacity(&g_read_buf, &g_read_cap, read_bytes))

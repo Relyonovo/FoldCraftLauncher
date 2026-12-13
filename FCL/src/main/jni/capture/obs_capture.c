@@ -71,6 +71,9 @@ static size_t g_out_cap;
 static uint8_t *g_tx_buf;
 static size_t g_tx_cap;
 
+static int g_logged_viewport;
+static int g_connect_fail_logged;
+
 static cap_read_pixels_fn p_read_pixels;
 static cap_pixel_store_fn p_pixel_store;
 static cap_get_int_fn p_get_int;
@@ -109,6 +112,13 @@ static int try_connect(void)
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		const int err = errno;
+		if (g_connect_fail_logged < 3) {
+			__android_log_print(ANDROID_LOG_WARN, TAG,
+					    "连接 OBS 侧 127.0.0.1:%d 失败：%s（errno=%d）", OBS_CAP_PORT,
+					    strerror(err), err);
+			g_connect_fail_logged++;
+		}
 		close(fd);
 		g_next_retry_ns = now + OBS_CAP_RETRY_NS;
 		return 0;
@@ -218,6 +228,11 @@ void obs_capture_on_swap(void)
 	const int sh = (int)viewport[3];
 	if (sw <= 0 || sh <= 0 || sw > OBS_CAP_MAX_W || sh > OBS_CAP_MAX_H)
 		return;
+
+	if (!g_logged_viewport) {
+		__android_log_print(ANDROID_LOG_INFO, TAG, "首帧视口 %dx%d", sw, sh);
+		g_logged_viewport = 1;
+	}
 
 	const size_t read_bytes = (size_t)sw * (size_t)sh * 4u;
 	if (!ensure_capacity(&g_read_buf, &g_read_cap, read_bytes))

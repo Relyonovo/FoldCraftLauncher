@@ -10,6 +10,8 @@
  *   · GL 入口全部 dlsym 取得，不引入链接期依赖（本模块与 EGL 加载器解耦）。
  */
 #include <android/log.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -71,6 +73,22 @@ static size_t g_out_cap;
 static uint8_t *g_tx_buf;
 static size_t g_tx_cap;
 
+static void cap_log(const char *fmt, ...)
+{
+	char line[512];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(line, sizeof(line), fmt, args);
+	va_end(args);
+	__android_log_print(ANDROID_LOG_INFO, TAG, "%s", line);
+
+	FILE *fp = fopen("/storage/emulated/0/FCL/obs_capture.log", "a");
+	if (fp) {
+		fprintf(fp, "%s\n", line);
+		fclose(fp);
+	}
+}
+
 static int g_logged_viewport;
 static int g_connect_fail_logged;
 
@@ -113,10 +131,9 @@ static int try_connect(void)
 
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
 		const int err = errno;
-		if (g_connect_fail_logged < 3) {
-			__android_log_print(ANDROID_LOG_WARN, TAG,
-					    "连接 OBS 侧 127.0.0.1:%d 失败：%s（errno=%d）", OBS_CAP_PORT,
-					    strerror(err), err);
+		if (g_connect_fail_logged < 5) {
+			cap_log("[obs_capture] 连接 127.0.0.1:%d 失败：%s（errno=%d）", OBS_CAP_PORT,
+				strerror(err), err);
 			g_connect_fail_logged++;
 		}
 		close(fd);
@@ -131,7 +148,7 @@ static int try_connect(void)
 		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
 	g_fd = fd;
-	__android_log_print(ANDROID_LOG_INFO, TAG, "已连接 OBS 侧 127.0.0.1:%d", OBS_CAP_PORT);
+	cap_log("[obs_capture] 已连接 OBS 侧 127.0.0.1:%d", OBS_CAP_PORT);
 	return 1;
 }
 
@@ -213,6 +230,12 @@ static void downsample_flip(const uint8_t *src, int sw, int sh, uint8_t *dst, in
 
 void obs_capture_on_swap(void)
 {
+	static int entered;
+	if (!entered) {
+		cap_log("[obs_capture] 首次进入 obs_capture_on_swap：钩子已生效");
+		entered = 1;
+	}
+
 	if (g_fd < 0 && !try_connect())
 		return;
 	if (!load_gl())
@@ -230,7 +253,7 @@ void obs_capture_on_swap(void)
 		return;
 
 	if (!g_logged_viewport) {
-		__android_log_print(ANDROID_LOG_INFO, TAG, "首帧视口 %dx%d", sw, sh);
+		cap_log("[obs_capture] 首帧视口 %dx%d", sw, sh);
 		g_logged_viewport = 1;
 	}
 

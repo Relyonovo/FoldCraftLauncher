@@ -228,6 +228,17 @@ static void downsample_flip(const uint8_t *src, int sw, int sh, uint8_t *dst, in
 	}
 }
 
+static int g_renderer_noted = -1;
+
+void obs_capture_note_renderer(int renderer)
+{
+	if (g_renderer_noted == renderer)
+		return;
+	g_renderer_noted = renderer;
+	cap_log("[obs_capture] 当前渲染桥 config_renderer=%d（0=GL4ES 1=VK_ZINK 2=VIRGL，以 FCL 枚举为准）",
+		renderer);
+}
+
 void obs_capture_on_swap(void)
 {
 	static int entered;

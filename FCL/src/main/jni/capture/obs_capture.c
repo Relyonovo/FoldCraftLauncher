@@ -50,6 +50,8 @@ typedef struct {
 typedef struct {
 	uint32_t magic;
 	uint32_t fps;
+	uint32_t max_width; /* 0 = 不限 */
+	uint32_t reserved;
 } obs_ctl_t;
 
 /* ---- GL 最小类型/常量（避免引入 GLES 头与链接期依赖） ---- */
@@ -110,12 +112,11 @@ static int g_gl_state;
 static uint64_t g_next_retry_ns;
 static uint64_t g_last_send_ns;
 static int g_target_fps = OBS_DEFAULT_FPS;
+static int g_target_width = OBS_CAP_TARGET_W;
 static uint8_t *g_read_buf;
 static size_t g_read_cap;
 static uint8_t *g_out_buf;
 static size_t g_out_cap;
-static uint8_t *g_tx_buf;
-static size_t g_tx_cap;
 static int g_logged_viewport;
 static int g_connect_fail_logged;
 static int g_probe_count;
@@ -311,10 +312,16 @@ static void poll_ctl(void)
 		if (n >= (ssize_t)sizeof(obs_ctl_t)) {
 			obs_ctl_t ctl;
 			memcpy(&ctl, buf, sizeof(ctl));
-			if (ctl.magic == OBS_CTL_MAGIC && ctl.fps >= 1 && ctl.fps <= 60 &&
-			    (int)ctl.fps != g_target_fps) {
+			if (ctl.magic != OBS_CTL_MAGIC)
+				continue;
+			if (ctl.fps >= 1 && ctl.fps <= 60 && (int)ctl.fps != g_target_fps) {
 				g_target_fps = (int)ctl.fps;
 				cap_log("[obs_capture] OBS 要求采集帧率 %d", g_target_fps);
+			}
+			if (ctl.max_width >= 240 && ctl.max_width <= 2048 &&
+			    (int)ctl.max_width != g_target_width) {
+				g_target_width = (int)ctl.max_width;
+				cap_log("[obs_capture] OBS 要求采集宽度 %d", g_target_width);
 			}
 		}
 	}
@@ -473,9 +480,9 @@ void obs_capture_on_swap(void)
 
 	int dw = sw;
 	int dh = sh;
-	if (sw > OBS_CAP_TARGET_W) {
-		dw = OBS_CAP_TARGET_W;
-		dh = (int)((long long)sh * OBS_CAP_TARGET_W / sw);
+	if (sw > g_target_width) {
+		dw = g_target_width;
+		dh = (int)((long long)sh * g_target_width / sw);
 	}
 	if (dw <= 0 || dh <= 0)
 		return;
@@ -504,11 +511,8 @@ void obs_capture_on_swap(void)
 	const uint8_t *payload_ptr = gpu_scaled ? g_read_buf : g_out_buf;
 	const size_t payload = out_bytes;
 
-	const size_t total = sizeof(obs_capture_header_t) + payload;
-	if (!ensure_capacity(&g_tx_buf, &g_tx_cap, total))
-		return;
-
-	obs_capture_header_t *hdr = (obs_capture_header_t *)g_tx_buf;
+	obs_capture_header_t hdr_storage;
+	obs_capture_header_t *hdr = &hdr_storage;
 	memset(hdr, 0, sizeof(*hdr));
 	hdr->magic = OBS_CAP_MAGIC;
 	hdr->version = OBS_CAP_VERSION;
@@ -517,9 +521,9 @@ void obs_capture_on_swap(void)
 	hdr->stride = (uint32_t)dw * 4u;
 	hdr->payload = (uint32_t)payload;
 	hdr->timestamp_ns = now;
-	memcpy(g_tx_buf + sizeof(*hdr), payload_ptr, payload);
 
-	if (!send_all(g_tx_buf, total)) {
+	/* 帧头与负载分开发送：省掉一次整帧 memcpy。 */
+	if (!send_all((const uint8_t *)hdr, sizeof(*hdr)) || !send_all(payload_ptr, payload)) {
 		cap_log("[obs_capture] 发送失败（errno=%d），断开重连", errno);
 		close_conn();
 		g_next_retry_ns = now + OBS_CAP_RETRY_NS;

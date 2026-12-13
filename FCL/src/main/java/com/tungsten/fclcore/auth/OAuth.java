@@ -37,8 +37,10 @@ public class OAuth {
     public static final OAuth MICROSOFT = new OAuth(
             "https://login.live.com/oauth20_authorize.srf",
             "https://login.live.com/oauth20_token.srf",
-            "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode",
-            "https://login.microsoftonline.com/consumers/oauth2/v2.0/token");
+            // 本 fork 用的是公共客户端 ID（v1 live 应用），设备码与令牌交换都必须走 v1 端点；
+            // v2 的 consumers 端点会以 AADSTS700016 拒绝该应用标识。
+            "https://login.live.com/oauth20_connect.srf",
+            "https://login.live.com/oauth20_token.srf");
 
     private final String authorizationURL;
     private final String accessTokenURL;

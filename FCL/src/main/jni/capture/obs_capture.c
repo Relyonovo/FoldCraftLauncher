@@ -37,6 +37,8 @@
 #define OBS_CAP_MAX_H 1440
 #define OBS_CAP_TARGET_W 1280
 #define OBS_CAP_RETRY_NS (3ull * 1000000000ull)
+#define OBS_CTL_MAGIC 0x4F425343u /* 'OBSC'：OBS 下发的控制包 */
+#define OBS_DEFAULT_FPS 30
 
 typedef struct {
 	uint32_t magic;
@@ -90,6 +92,35 @@ static void cap_log(const char *fmt, ...)
 }
 
 static int g_logged_viewport;
+static int g_target_fps = OBS_DEFAULT_FPS;
+
+typedef struct {
+	uint32_t magic;
+	uint32_t fps;
+} obs_ctl_t;
+
+/* 非阻塞读取 OBS 下发的控制包（目前只有帧率）。 */
+static void poll_ctl(void)
+{
+	if (g_fd < 0)
+		return;
+
+	uint8_t buf[64];
+	for (;;) {
+		ssize_t n = recv(g_fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (n <= 0)
+			return;
+		if (n >= (ssize_t)sizeof(obs_ctl_t)) {
+			obs_ctl_t ctl;
+			memcpy(&ctl, buf, sizeof(ctl));
+			if (ctl.magic == OBS_CTL_MAGIC && ctl.fps >= 1 && ctl.fps <= 60 &&
+			    (int)ctl.fps != g_target_fps) {
+				g_target_fps = (int)ctl.fps;
+				cap_log("[obs_capture] OBS 要求采集帧率 %d", g_target_fps);
+			}
+		}
+	}
+}
 static int g_connect_fail_logged;
 
 static cap_read_pixels_fn p_read_pixels;
@@ -330,8 +361,11 @@ void obs_capture_on_swap(void)
 	if (g_probe_count < 5)
 		probe_frame("swap 前");
 
+	poll_ctl();
+
 	const uint64_t now = now_ns();
-	if (now - g_last_send_ns < 1000000000ull / OBS_CAP_MAX_FPS)
+	const uint64_t min_interval = 1000000000ull / (uint64_t)(g_target_fps > 0 ? g_target_fps : 1);
+	if (now - g_last_send_ns < min_interval)
 		return;
 
 	cap_gl_int_t viewport[4] = {0, 0, 0, 0};

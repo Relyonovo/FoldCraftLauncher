@@ -145,6 +145,7 @@ add_library(
     ctxbridges/egl_loader.c
     ctxbridges/osmesa_loader.c
     ctxbridges/swap_interval_no_egl.c
+    capture/obs_capture.c
     environ/environ.c
     input_bridge_v3.c
     virgl/virgl.c
@@ -164,6 +165,7 @@ target_include_directories(
         PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/ctxbridges
+        ${CMAKE_CURRENT_SOURCE_DIR}/capture
         ${CMAKE_CURRENT_SOURCE_DIR}/environ
         ${CMAKE_CURRENT_SOURCE_DIR}/virgl
 )

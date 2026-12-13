@@ -1,0 +1,266 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * obs_capture.c —— FCL 侧「客户端送帧」发送端（Phase 1 原型）
+ *
+ * 设计取舍：
+ *   · 帧在 eglSwapBuffers 之前读取，此时后台缓冲内容完整；读完后由 FCL 正常交换。
+ *   · 走 TCP 127.0.0.1，OBS 侧监听同一端口；连接不上就退避，不影响游戏本身。
+ *   · Phase 1 用 glReadPixels 走 CPU 回读，并按最近邻缩到不超过 1280 宽，
+ *     仅用于验证链路；Phase 2 换成 AHardwareBuffer 共享，不再回读。
+ *   · GL 入口全部 dlsym 取得，不引入链接期依赖（本模块与 EGL 加载器解耦）。
+ */
+#include <android/log.h>
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "obs_capture.h"
+
+#define TAG "OBSCapture"
+
+#define OBS_CAP_PORT 39187
+#define OBS_CAP_MAGIC 0x4F425346u /* 'OBSF' */
+#define OBS_CAP_VERSION 1u
+#define OBS_CAP_MAX_FPS 30
+#define OBS_CAP_MAX_W 2560
+#define OBS_CAP_MAX_H 1440
+#define OBS_CAP_TARGET_W 1280
+#define OBS_CAP_RETRY_NS (3ull * 1000000000ull)
+
+typedef struct {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t payload;
+	uint64_t timestamp_ns;
+} obs_capture_header_t;
+
+/* 最小 GL 类型与常量，避免把 GLES 头文件/库引进来 */
+typedef unsigned int cap_gl_enum_t;
+typedef int cap_gl_int_t;
+typedef int cap_gl_sizei_t;
+typedef void (*cap_read_pixels_fn)(cap_gl_int_t, cap_gl_int_t, cap_gl_sizei_t, cap_gl_sizei_t,
+				   cap_gl_enum_t, cap_gl_enum_t, void *);
+typedef void (*cap_pixel_store_fn)(cap_gl_enum_t, cap_gl_int_t);
+typedef void (*cap_get_int_fn)(cap_gl_enum_t, cap_gl_int_t *);
+
+#define CAP_GL_VIEWPORT 0x0BA2
+#define CAP_GL_PACK_ALIGNMENT 0x0D05
+#define CAP_GL_RGBA 0x1908
+#define CAP_GL_UNSIGNED_BYTE 0x1401
+
+static int g_fd = -1;
+static int g_gl_state; /* 0 = 未尝试, 1 = 可用, -1 = 不可用 */
+static uint64_t g_next_retry_ns;
+static uint64_t g_last_send_ns;
+static uint8_t *g_read_buf;
+static size_t g_read_cap;
+static uint8_t *g_out_buf;
+static size_t g_out_cap;
+static uint8_t *g_tx_buf;
+static size_t g_tx_cap;
+
+static cap_read_pixels_fn p_read_pixels;
+static cap_pixel_store_fn p_pixel_store;
+static cap_get_int_fn p_get_int;
+
+static uint64_t now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void close_conn(void)
+{
+	if (g_fd >= 0) {
+		close(g_fd);
+		g_fd = -1;
+	}
+}
+
+static int try_connect(void)
+{
+	const uint64_t now = now_ns();
+	if (now < g_next_retry_ns)
+		return 0;
+
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		g_next_retry_ns = now + OBS_CAP_RETRY_NS;
+		return 0;
+	}
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(OBS_CAP_PORT);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		close(fd);
+		g_next_retry_ns = now + OBS_CAP_RETRY_NS;
+		return 0;
+	}
+
+	int one = 1;
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags >= 0)
+		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+	g_fd = fd;
+	__android_log_print(ANDROID_LOG_INFO, TAG, "已连接 OBS 侧 127.0.0.1:%d", OBS_CAP_PORT);
+	return 1;
+}
+
+static int load_gl(void)
+{
+	if (g_gl_state > 0)
+		return 1;
+	if (g_gl_state < 0)
+		return 0;
+
+	void *handle = dlopen("libGLESv2.so", RTLD_LAZY | RTLD_NOLOAD);
+	if (handle == NULL)
+		handle = dlopen("libGLESv2.so", RTLD_LAZY);
+	if (handle == NULL) {
+		g_gl_state = -1;
+		__android_log_print(ANDROID_LOG_ERROR, TAG, "无法加载 libGLESv2.so: %s", dlerror());
+		return 0;
+	}
+
+	p_read_pixels = (cap_read_pixels_fn)dlsym(handle, "glReadPixels");
+	p_pixel_store = (cap_pixel_store_fn)dlsym(handle, "glPixelStorei");
+	p_get_int = (cap_get_int_fn)dlsym(handle, "glGetIntegerv");
+	if (p_read_pixels == NULL || p_pixel_store == NULL || p_get_int == NULL) {
+		g_gl_state = -1;
+		__android_log_print(ANDROID_LOG_ERROR, TAG, "libGLESv2.so 缺少所需入口");
+		return 0;
+	}
+
+	g_gl_state = 1;
+	return 1;
+}
+
+static int ensure_capacity(uint8_t **buf, size_t *cap, size_t need)
+{
+	if (*cap >= need)
+		return 1;
+	uint8_t *next = realloc(*buf, need);
+	if (next == NULL)
+		return 0;
+	*buf = next;
+	*cap = need;
+	return 1;
+}
+
+static int send_all(const uint8_t *data, size_t size)
+{
+	size_t sent = 0;
+	uint64_t deadline = now_ns() + 50000000ull; /* 50ms 上限，超时就断链丢帧 */
+
+	while (sent < size) {
+		ssize_t n = send(g_fd, data + sent, size - sent, MSG_NOSIGNAL);
+		if (n > 0) {
+			sent += (size_t)n;
+			continue;
+		}
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (now_ns() > deadline)
+				return 0;
+			struct pollfd pfd = {.fd = g_fd, .events = POLLOUT, .revents = 0};
+			poll(&pfd, 1, 5);
+			continue;
+		}
+		return 0;
+	}
+	return 1;
+}
+
+/* 最近邻缩放到目标宽度并垂直翻转：OBS 侧的 RGBA 帧按自上而下解释。 */
+static void downsample_flip(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh)
+{
+	for (int y = 0; y < dh; y++) {
+		const int sy = (int)((long long)(dh - 1 - y) * sh / dh);
+		const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * (size_t)sw * 4u);
+		uint32_t *drow = (uint32_t *)(dst + (size_t)y * (size_t)dw * 4u);
+		for (int x = 0; x < dw; x++)
+			drow[x] = srow[(size_t)x * (size_t)sw / (size_t)dw];
+	}
+}
+
+void obs_capture_on_swap(void)
+{
+	if (g_fd < 0 && !try_connect())
+		return;
+	if (!load_gl())
+		return;
+
+	const uint64_t now = now_ns();
+	if (now - g_last_send_ns < 1000000000ull / OBS_CAP_MAX_FPS)
+		return;
+
+	cap_gl_int_t viewport[4] = {0, 0, 0, 0};
+	p_get_int(CAP_GL_VIEWPORT, viewport);
+	const int sw = (int)viewport[2];
+	const int sh = (int)viewport[3];
+	if (sw <= 0 || sh <= 0 || sw > OBS_CAP_MAX_W || sh > OBS_CAP_MAX_H)
+		return;
+
+	const size_t read_bytes = (size_t)sw * (size_t)sh * 4u;
+	if (!ensure_capacity(&g_read_buf, &g_read_cap, read_bytes))
+		return;
+
+	p_pixel_store(CAP_GL_PACK_ALIGNMENT, 1);
+	p_read_pixels(0, 0, (cap_gl_sizei_t)sw, (cap_gl_sizei_t)sh, CAP_GL_RGBA, CAP_GL_UNSIGNED_BYTE,
+		      g_read_buf);
+
+	int dw = sw;
+	int dh = sh;
+	if (sw > OBS_CAP_TARGET_W) {
+		dw = OBS_CAP_TARGET_W;
+		dh = (int)((long long)sh * OBS_CAP_TARGET_W / sw);
+		if (dh <= 0)
+			return;
+	}
+
+	const size_t out_bytes = (size_t)dw * (size_t)dh * 4u;
+	if (!ensure_capacity(&g_out_buf, &g_out_cap, out_bytes))
+		return;
+	downsample_flip(g_read_buf, sw, sh, g_out_buf, dw, dh);
+
+	const size_t payload = out_bytes;
+	const size_t total = sizeof(obs_capture_header_t) + payload;
+	if (!ensure_capacity(&g_tx_buf, &g_tx_cap, total))
+		return;
+
+	obs_capture_header_t *hdr = (obs_capture_header_t *)g_tx_buf;
+	memset(hdr, 0, sizeof(*hdr));
+	hdr->magic = OBS_CAP_MAGIC;
+	hdr->version = OBS_CAP_VERSION;
+	hdr->width = (uint32_t)dw;
+	hdr->height = (uint32_t)dh;
+	hdr->stride = (uint32_t)dw * 4u;
+	hdr->payload = (uint32_t)payload;
+	hdr->timestamp_ns = now;
+	memcpy(g_tx_buf + sizeof(*hdr), g_out_buf, payload);
+
+	if (!send_all(g_tx_buf, total)) {
+		close_conn();
+		g_next_retry_ns = now + OBS_CAP_RETRY_NS;
+		return;
+	}
+	g_last_send_ns = now;
+}

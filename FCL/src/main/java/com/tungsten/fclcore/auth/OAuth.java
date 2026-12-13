@@ -102,8 +102,11 @@ public class OAuth {
     }
 
     private Result authenticateDevice(Options options) throws IOException, InterruptedException, JsonParseException, AuthenticationException {
+        // v1 端点（login.live.com/oauth20_connect.srf）要求显式带 response_type；
+        // v2 端点会忽略该字段，两种端点都能用同一段请求。
         DeviceTokenResponse deviceTokenResponse = HttpRequest.POST(deviceCodeURL)
-                .form(pair("client_id", options.callback.getClientId()), pair("scope", options.scope))
+                .form(pair("client_id", options.callback.getClientId()), pair("scope", options.scope),
+                        pair("response_type", "device_code"))
                 .ignoreHttpCode()
                 .retry(5)
                 .getJson(DeviceTokenResponse.class);

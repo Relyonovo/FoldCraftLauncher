@@ -1,4 +1,5 @@
 #include "egl_bridge.h"
+#include "capture/obs_capture.h"
 #include <jni.h>
 #include <assert.h>
 #include <dlfcn.h>
@@ -381,6 +382,7 @@ EXTERNAL_API void pojavSetWindowHint(int hint, int value) {
 
 EXTERNAL_API void pojavSwapBuffers() {
     atomic_fetch_add(&fps, 1);
+    obs_capture_note_renderer((int) pojav_environ->config_renderer);
     // SDL 模式（config_renderer 未匹配任何渲染桥）下这些调用必须为 no-op，
     // 否则 br_* 函数指针为 NULL 会空指针崩溃（fixPojavGLContext 路径）
     if (pojav_environ->config_renderer == RENDERER_VK_ZINK

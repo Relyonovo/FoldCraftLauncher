@@ -146,6 +146,7 @@ add_library(
     ctxbridges/osmesa_loader.c
     ctxbridges/swap_interval_no_egl.c
     capture/obs_capture.c
+    capture/obs_ahb.c
     environ/environ.c
     input_bridge_v3.c
     virgl/virgl.c

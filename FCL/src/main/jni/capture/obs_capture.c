@@ -356,6 +356,27 @@ void obs_capture_on_swap(void)
 	p_read_pixels(0, 0, (cap_gl_sizei_t)sw, (cap_gl_sizei_t)sh, CAP_GL_RGBA, CAP_GL_UNSIGNED_BYTE,
 		      g_read_buf);
 
+	static int dumped;
+	if (!dumped) {
+		dumped = 1;
+		const int tw = 640;
+		const int th = sh * tw / sw;
+		FILE *fp = fopen("/storage/emulated/0/FCL/frame_dump.ppm", "wb");
+		if (fp && th > 0) {
+			fprintf(fp, "P6\n%d %d\n255\n", tw, th);
+			for (int y = 0; y < th; y++) {
+				const int sy = (int)((long long)(th - 1 - y) * sh / th);
+				const uint8_t *row = g_read_buf + (size_t)sy * (size_t)sw * 4u;
+				for (int x = 0; x < tw; x++) {
+					const uint8_t *px = row + (size_t)((long long)x * sw / tw) * 4u;
+					fwrite(px, 1, 3, fp);
+				}
+			}
+			fclose(fp);
+			cap_log("[obs_capture] 已导出首帧缩略图 /storage/emulated/0/FCL/frame_dump.ppm");
+		}
+	}
+
 	int dw = sw;
 	int dh = sh;
 	if (sw > OBS_CAP_TARGET_W) {
@@ -387,9 +408,17 @@ void obs_capture_on_swap(void)
 	memcpy(g_tx_buf + sizeof(*hdr), g_out_buf, payload);
 
 	if (!send_all(g_tx_buf, total)) {
+		cap_log("[obs_capture] 发送失败（errno=%d），断开重连", errno);
 		close_conn();
 		g_next_retry_ns = now + OBS_CAP_RETRY_NS;
 		return;
 	}
 	g_last_send_ns = now;
+
+	static unsigned long long sent_frames;
+	sent_frames++;
+	if (sent_frames == 1)
+		cap_log("[obs_capture] 已发出首帧 %dx%d（%zu 字节）", dw, dh, payload);
+	else if (sent_frames % 100 == 0)
+		cap_log("[obs_capture] 已发送 %llu 帧，最近 %dx%d", sent_frames, dw, dh);
 }

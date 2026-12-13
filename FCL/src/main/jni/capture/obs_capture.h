@@ -14,6 +14,9 @@ extern "C" {
 /* 在桥接的 eglSwapBuffers 之前调用：采集当前后台缓冲并发送。 */
 void obs_capture_on_swap(void);
 
+/* 记录当前渲染桥标识（pojav_environ->config_renderer），仅用于诊断落盘一次。 */
+void obs_capture_note_renderer(int renderer);
+
 #ifdef __cplusplus
 }
 #endif

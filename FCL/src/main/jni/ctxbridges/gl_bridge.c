@@ -12,6 +12,7 @@
 #include "gl_bridge.h"
 #include "egl_loader.h"
 #include "log.h"
+#include "capture/obs_capture.h"
 
 //
 // Created by maks on 17.09.2022.
@@ -28,6 +29,8 @@ static EGLBoolean bridge_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurf
 }
 
 static EGLBoolean bridge_eglSwapBuffers(EGLDisplay dpy, EGLSurface draw) {
+    // 采集必须在交换前进行：交换之后后台缓冲内容不再保证有效。
+    obs_capture_on_swap();
     if (sfpew_eglSwapBuffers_p != NULL) return sfpew_eglSwapBuffers_p(dpy, draw);
     return eglSwapBuffers_p(dpy, draw);
 }

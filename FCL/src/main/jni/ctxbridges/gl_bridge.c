@@ -31,8 +31,11 @@ static EGLBoolean bridge_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurf
 static EGLBoolean bridge_eglSwapBuffers(EGLDisplay dpy, EGLSurface draw) {
     // 采集必须在交换前进行：交换之后后台缓冲内容不再保证有效。
     obs_capture_on_swap();
-    if (sfpew_eglSwapBuffers_p != NULL) return sfpew_eglSwapBuffers_p(dpy, draw);
-    return eglSwapBuffers_p(dpy, draw);
+    EGLBoolean ret = (sfpew_eglSwapBuffers_p != NULL) ? sfpew_eglSwapBuffers_p(dpy, draw)
+                                                     : eglSwapBuffers_p(dpy, draw);
+    // 诊断：交换后再采样一次，用于比对“读到的是不是黑屏”。
+    obs_capture_probe_after();
+    return ret;
 }
 
 // SFPEW 启用时建上下文同样走包装层：native-profile 逐上下文自动开关以包装层

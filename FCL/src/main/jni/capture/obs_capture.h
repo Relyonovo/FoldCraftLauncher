@@ -17,6 +17,9 @@ void obs_capture_on_swap(void);
 /* 记录当前渲染桥标识（pojav_environ->config_renderer），仅用于诊断落盘一次。 */
 void obs_capture_note_renderer(int renderer);
 
+/* 诊断用：交换之后再读一次，只统计非零像素比例并落盘（前 5 帧），不发帧。 */
+void obs_capture_probe_after(void);
+
 #ifdef __cplusplus
 }
 #endif

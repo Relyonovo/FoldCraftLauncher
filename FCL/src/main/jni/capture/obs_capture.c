@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "obs_capture.h"
+#include "obs_ahb.h"
 
 #define TAG "OBSCapture"
 
@@ -486,6 +487,18 @@ void obs_capture_on_swap(void)
 	}
 	if (dw <= 0 || dh <= 0)
 		return;
+
+	/* 优先走零拷贝：直接交句柄给 OBS，像素不回 CPU。失败则回落到回读路径。 */
+	if (obs_ahb_start(dw, dh) && obs_ahb_send_frame(sw, sh, now)) {
+		g_last_send_ns = now;
+		static unsigned long long ahb_frames;
+		ahb_frames++;
+		if (ahb_frames == 1)
+			cap_log("[obs_capture] 零拷贝首帧已发送 %dx%d", dw, dh);
+		else if (ahb_frames % 300 == 0)
+			cap_log("[obs_capture] 零拷贝已发送 %llu 帧", ahb_frames);
+		return;
+	}
 
 	const size_t out_bytes = (size_t)dw * (size_t)dh * 4u;
 	if (!ensure_capacity(&g_out_buf, &g_out_cap, out_bytes))

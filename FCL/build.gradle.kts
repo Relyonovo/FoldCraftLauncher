@@ -225,10 +225,14 @@ androidComponents {
 
         // JRE 资产不放在 src/main/assets 里（AGP 的 mergeAssets 不应用 source set 的 exclude 过滤），
         // 而是按架构注册为生成源；arch 变化会让 Sync 任务重新执行，mergeAssets 随之重跑，避免产物残留旧架构文件。
-        if (System.getProperty("arch", "all") != "all") {
-            variant.sources.assets?.addGeneratedSourceDirectory(filterJreAssets) { it.outputDir }
-        } else {
-            variant.sources.assets?.addStaticSourceDirectory("src/main/jreAssets")
+        // -Djre=none：不打包内置 Java 运行时（约 93MB），用于自己迭代的瘦身包。
+        // 运行时在首次安装时已解压到应用私有目录，升级安装不会删除，因此该模式下仍可正常启动。
+        if (System.getProperty("jre") != "none") {
+            if (System.getProperty("arch", "all") != "all") {
+                variant.sources.assets?.addGeneratedSourceDirectory(filterJreAssets) { it.outputDir }
+            } else {
+                variant.sources.assets?.addStaticSourceDirectory("src/main/jreAssets")
+            }
         }
 
         // LWJGL natives 打包在 lwjgl-*-natives aar 的 assets/app_runtime/lwjgl/<版本>/natives/<abi> 下，

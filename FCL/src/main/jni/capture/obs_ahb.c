@@ -49,6 +49,12 @@ typedef int egl_int_t;
 #define EGL_NONE 0x3038
 
 typedef void (*p_gl_gen_t)(gl_sizei_t, gl_uint_t *);
+typedef void (*p_gl_get_int_t)(gl_enum_t, gl_int_t *);
+static p_gl_get_int_t p_get_int;
+typedef void (*p_gl_tex_image_fn_t)(gl_enum_t, gl_int_t, gl_int_t, gl_sizei_t, gl_sizei_t, gl_int_t,
+				   gl_enum_t, gl_enum_t, const void *);
+static p_gl_tex_image_fn_t p_tex_image;
+
 typedef void (*p_gl_bind_t)(gl_enum_t, gl_uint_t);
 typedef void (*p_gl_tex_param_t)(gl_enum_t, gl_enum_t, gl_int_t);
 typedef void (*p_gl_fbo_tex_t)(gl_enum_t, gl_enum_t, gl_enum_t, gl_uint_t, gl_int_t);
@@ -61,6 +67,144 @@ typedef void *(*p_egl_native_buffer_t)(AHardwareBuffer *);
 typedef void (*p_gl_read_t)(gl_int_t, gl_int_t, gl_sizei_t, gl_sizei_t, gl_enum_t, gl_enum_t, void *);
 static p_gl_read_t p_read;
 static int g_pixel_checked;
+
+/* 着色器绘制所需（把窗口画面拷进纹理后画进共享缓冲） */
+typedef unsigned int gl_uint_t2;
+typedef void (*p_gl_shader_src_t)(gl_uint_t, int, const char *const *, const int *);
+typedef gl_uint_t (*p_gl_create_t)(gl_enum_t);
+typedef void (*p_gl_shader_iv_t)(gl_uint_t, gl_enum_t, gl_int_t *);
+typedef void (*p_gl_attach_t)(gl_uint_t, gl_uint_t);
+typedef void (*p_gl_link_t)(gl_uint_t);
+typedef void (*p_gl_use_t)(gl_uint_t);
+typedef gl_int_t (*p_gl_get_loc_t)(gl_uint_t, const char *);
+typedef void (*p_gl_uniform1i_t)(gl_int_t, gl_int_t);
+typedef void (*p_gl_attrib_ptr_t)(gl_uint_t, gl_int_t, gl_enum_t, unsigned char, gl_int_t, const void *);
+typedef void (*p_gl_enable_attr_t)(gl_uint_t);
+typedef void (*p_gl_gen_buf_t)(gl_sizei_t, gl_uint_t *);
+typedef void (*p_gl_bind_buf_t)(gl_enum_t, gl_uint_t);
+typedef void (*p_gl_buf_data_t)(gl_enum_t, long, const void *, gl_enum_t);
+typedef void (*p_gl_draw_t)(gl_enum_t, gl_int_t, gl_int_t);
+typedef void (*p_gl_viewport_t)(gl_int_t, gl_int_t, gl_sizei_t, gl_sizei_t);
+typedef void (*p_gl_active_tex_t)(gl_enum_t);
+typedef void (*p_gl_enable_t)(gl_enum_t);
+typedef unsigned char (*p_gl_is_enabled_t)(gl_enum_t);
+typedef void (*p_gl_copy_tex_sub_t)(gl_enum_t, gl_int_t, gl_int_t, gl_int_t, gl_int_t, gl_int_t, gl_sizei_t,
+				    gl_sizei_t);
+
+static p_gl_create_t p_create_shader;
+typedef void (*p_gl_compile_t)(gl_uint_t);
+typedef void (*p_gl_attach_fn_t)(gl_uint_t, gl_uint_t);
+static p_gl_compile_t p_compile_shader;
+typedef gl_uint_t (*p_gl_create_prog_t)(void);
+static p_gl_create_prog_t p_create_program;
+static p_gl_attach_fn_t p_attach_shader;
+static p_gl_shader_src_t p_shader_source;
+static p_gl_shader_iv_t p_get_shader_iv;
+static p_gl_link_t p_link_program;
+static p_gl_shader_iv_t p_get_program_iv;
+static p_gl_use_t p_use_program;
+static p_gl_get_loc_t p_get_attrib_loc;
+static p_gl_get_loc_t p_get_uniform_loc;
+static p_gl_uniform1i_t p_uniform1i;
+static p_gl_attrib_ptr_t p_vertex_attrib_ptr;
+static p_gl_enable_attr_t p_enable_vertex_attrib;
+static p_gl_gen_buf_t p_gen_buffer;
+static p_gl_bind_buf_t p_bind_buffer;
+static p_gl_buf_data_t p_buffer_data;
+static p_gl_draw_t p_draw_arrays;
+static p_gl_viewport_t p_viewport;
+static p_gl_active_tex_t p_active_texture;
+static p_gl_enable_t p_enable;
+static p_gl_is_enabled_t p_is_enabled;
+typedef void (*p_gl_disable_t)(gl_enum_t);
+static p_gl_disable_t p_disable;
+static p_gl_copy_tex_sub_t p_copy_tex_sub;
+
+#define GL_VERTEX_SHADER 0x8B31
+#define GL_FRAGMENT_SHADER 0x8B30
+#define GL_COMPILE_STATUS 0x8B81
+#define GL_LINK_STATUS 0x8B82
+#define GL_ARRAY_BUFFER 0x8892
+#define GL_STATIC_DRAW 0x88E4
+#define GL_TRIANGLE_STRIP 0x0005
+#define GL_FLOAT 0x1406
+#define GL_DEPTH_TEST 0x0B71
+#define GL_BLEND 0x0BE2
+#define GL_CULL_FACE 0x0B44
+#define GL_TEXTURE0 0x84C0
+#define GL_CURRENT_PROGRAM 0x8B8D
+#define GL_ARRAY_BUFFER_BINDING 0x8894
+#define GL_TEXTURE_BINDING_2D 0x8069
+#define GL_VIEWPORT 0x0BA2
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_FRAMEBUFFER_BINDING 0x8CA6
+
+static gl_uint_t g_quad_prog;
+static gl_uint_t g_quad_vbo;
+static gl_uint_t g_copy_tex;
+static gl_int_t g_loc_pos = -1;
+static gl_int_t g_loc_uv = -1;
+static gl_int_t g_loc_tex = -1;
+
+/* 把当前默认帧缓冲拷进普通纹理，再用四边形画进共享缓冲（blit 对 EGLImage 无效）。 */
+static int draw_into_slot(int slot, int src_w, int src_h)
+{
+	if (!setup_quad() || !p_copy_tex_sub || !p_use_program || !p_bind_buffer ||
+	    !p_vertex_attrib_ptr || !p_enable_vertex_attrib || !p_draw_arrays || !p_viewport ||
+	    !p_get_int || !p_enable || !p_is_enabled)
+		return 0;
+
+	if (!g_copy_tex)
+		p_gen_tex(1, &g_copy_tex);
+	p_bind_tex(GL_TEXTURE_2D, g_copy_tex);
+	p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)src_w, (gl_sizei_t)src_h, 0, GL_RGBA,
+		    GL_UNSIGNED_BYTE, NULL);
+	p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (gl_sizei_t)src_w, (gl_sizei_t)src_h);
+
+	gl_int_t prev_prog = 0, prev_fbo = 0, prev_vp[4] = {0, 0, 0, 0};
+	p_get_int(GL_CURRENT_PROGRAM, &prev_prog);
+	p_get_int(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+	p_get_int(GL_VIEWPORT, prev_vp);
+
+	const unsigned char had_depth = p_is_enabled(GL_DEPTH_TEST);
+	const unsigned char had_blend = p_is_enabled(GL_BLEND);
+	const unsigned char had_cull = p_is_enabled(GL_CULL_FACE);
+	/* 画四边形期间关掉会干扰的状态；结束时按原样恢复 */
+	if (p_disable) {
+		p_disable(GL_DEPTH_TEST);
+		p_disable(GL_BLEND);
+		p_disable(GL_CULL_FACE);
+	}
+
+	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
+	p_viewport(0, 0, (gl_sizei_t)g_width, (gl_sizei_t)g_height);
+	p_use_program(g_quad_prog);
+	p_active_texture(GL_TEXTURE0);
+	p_bind_tex(GL_TEXTURE_2D, g_copy_tex);
+	p_uniform1i(g_loc_tex, 0);
+	p_bind_buffer(GL_ARRAY_BUFFER, g_quad_vbo);
+	p_vertex_attrib_ptr((gl_uint_t)g_loc_pos, 2, GL_FLOAT, 0, 16, (const void *)0);
+	p_vertex_attrib_ptr((gl_uint_t)g_loc_uv, 2, GL_FLOAT, 0, 16, (const void *)(uintptr_t)8);
+	p_enable_vertex_attrib((gl_uint_t)g_loc_pos);
+	p_enable_vertex_attrib((gl_uint_t)g_loc_uv);
+	p_draw_arrays(GL_TRIANGLE_STRIP, 0, 4);
+	if (p_enable) {
+		if (had_depth)
+			p_enable(GL_DEPTH_TEST);
+		if (had_blend)
+			p_enable(GL_BLEND);
+		if (had_cull)
+			p_enable(GL_CULL_FACE);
+	}
+
+	p_bind_buffer(GL_ARRAY_BUFFER, 0);
+	p_use_program((gl_uint_t)prev_prog);
+	p_bind_fbo(GL_FRAMEBUFFER, (gl_uint_t)prev_fbo);
+	p_viewport(prev_vp[0], prev_vp[1], (gl_sizei_t)prev_vp[2], (gl_sizei_t)prev_vp[3]);
+	return 1;
+}
 
 static p_gl_gen_t p_gen_tex;
 static p_gl_gen_t p_gen_fbo;
@@ -126,6 +270,8 @@ static int load_syms(void)
 	typedef void *(*get_proc_t)(const char *);
 	get_proc_t get_proc = (get_proc_t)dlsym(egl, "eglGetProcAddress");
 
+	p_get_int = (p_gl_get_int_t)dlsym(gles, "glGetIntegerv");
+	p_tex_image = (p_gl_tex_image_fn_t)dlsym(gles, "glTexImage2D");
 	p_gen_tex = (p_gl_gen_t)dlsym(gles, "glGenTextures");
 	p_gen_fbo = (p_gl_gen_t)dlsym(gles, "glGenFramebuffers");
 	p_bind_tex = (p_gl_bind_t)dlsym(gles, "glBindTexture");
@@ -157,6 +303,38 @@ static int load_syms(void)
 
 	if (!p_gen_tex || !p_gen_fbo || !p_bind_tex || !p_bind_fbo || !p_tex_param || !p_fbo_tex ||
 	    !p_check_fbo || !p_blit || !p_egl_image_tex || !p_egl_create_image || !p_egl_native_buffer)
+		return 0;
+
+	/* 着色器绘制所需的入口：缺失则退回 blit（虽然会黑，但不会崩） */
+	p_create_shader = (p_gl_create_t)dlsym(gles, "glCreateShader");
+	p_compile_shader = (p_gl_compile_t)dlsym(gles, "glCompileShader");
+	p_create_program = (p_gl_create_prog_t)dlsym(gles, "glCreateProgram");
+	p_attach_shader = (p_gl_attach_fn_t)dlsym(gles, "glAttachShader");
+	p_shader_source = (p_gl_shader_src_t)dlsym(gles, "glShaderSource");
+	p_get_shader_iv = (p_gl_shader_iv_t)dlsym(gles, "glGetShaderiv");
+	p_link_program = (p_gl_link_t)dlsym(gles, "glLinkProgram");
+	p_get_program_iv = (p_gl_shader_iv_t)dlsym(gles, "glGetProgramiv");
+	p_use_program = (p_gl_use_t)dlsym(gles, "glUseProgram");
+	p_get_attrib_loc = (p_gl_get_loc_t)dlsym(gles, "glGetAttribLocation");
+	p_get_uniform_loc = (p_gl_get_loc_t)dlsym(gles, "glGetUniformLocation");
+	p_uniform1i = (p_gl_uniform1i_t)dlsym(gles, "glUniform1i");
+	p_vertex_attrib_ptr = (p_gl_attrib_ptr_t)dlsym(gles, "glVertexAttribPointer");
+	p_enable_vertex_attrib = (p_gl_enable_attr_t)dlsym(gles, "glEnableVertexAttribArray");
+	p_gen_buffer = (p_gl_gen_buf_t)dlsym(gles, "glGenBuffers");
+	p_bind_buffer = (p_gl_bind_buf_t)dlsym(gles, "glBindBuffer");
+	p_buffer_data = (p_gl_buf_data_t)dlsym(gles, "glBufferData");
+	p_draw_arrays = (p_gl_draw_t)dlsym(gles, "glDrawArrays");
+	p_viewport = (p_gl_viewport_t)dlsym(gles, "glViewport");
+	p_active_texture = (p_gl_active_tex_t)dlsym(gles, "glActiveTexture");
+	p_enable = (p_gl_enable_t)dlsym(gles, "glEnable");
+	p_is_enabled = (p_gl_is_enabled_t)dlsym(gles, "glIsEnabled");
+	p_disable = (p_gl_disable_t)dlsym(gles, "glDisable");
+	p_copy_tex_sub = (p_gl_copy_tex_sub_t)dlsym(gles, "glCopyTexSubImage2D");
+	if (!p_create_shader || !p_create_program || !p_compile_shader || !p_attach_shader || !p_shader_source || !p_get_shader_iv || !p_link_program ||
+	    !p_get_program_iv || !p_use_program || !p_get_attrib_loc || !p_get_uniform_loc ||
+	    !p_uniform1i || !p_vertex_attrib_ptr || !p_enable_vertex_attrib || !p_gen_buffer ||
+	    !p_bind_buffer || !p_buffer_data || !p_draw_arrays || !p_viewport || !p_active_texture ||
+	    !p_enable || !p_copy_tex_sub)
 		return 0;
 	return 1;
 }
@@ -264,6 +442,75 @@ int obs_ahb_start(int width, int height)
 	return 1;
 }
 
+static const char *QUAD_VS = "attribute vec2 aPos;\n"
+			     "attribute vec2 aUv;\n"
+			     "varying vec2 vUv;\n"
+			     "void main(){ vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+static const char *QUAD_FS = "precision mediump float;\n"
+			     "varying vec2 vUv;\n"
+			     "uniform sampler2D uTex;\n"
+			     "void main(){ gl_FragColor = texture2D(uTex, vUv); }\n";
+
+/* 编译全屏四边形程序；失败返回 0。 */
+static int setup_quad(void)
+{
+	if (g_quad_prog)
+		return 1;
+	if (!p_create_shader || !p_compile_shader || !p_attach_shader || !p_shader_source ||
+	    !p_get_shader_iv || !p_create_program || !p_link_program || !p_get_program_iv ||
+	    !p_gen_buffer || !p_bind_buffer || !p_buffer_data || !p_get_attrib_loc ||
+	    !p_vertex_attrib_ptr || !p_enable_vertex_attrib || !p_draw_arrays)
+		return 0;
+
+	gl_uint_t vs = p_create_shader(GL_VERTEX_SHADER);
+	gl_uint_t fs = p_create_shader(GL_FRAGMENT_SHADER);
+	if (!vs || !fs)
+		return 0;
+	p_shader_source(vs, 1, &QUAD_VS, NULL);
+	p_shader_source(fs, 1, &QUAD_FS, NULL);
+	p_compile_shader(vs);
+	p_compile_shader(fs);
+
+	gl_int_t ok = 0;
+	p_get_shader_iv(fs, GL_COMPILE_STATUS, &ok);
+	if (!ok) {
+		ahb_log("[ahb] 片段着色器编译失败");
+		return 0;
+	}
+
+	g_quad_prog = p_create_program();
+	p_attach_shader(g_quad_prog, vs);
+	p_attach_shader(g_quad_prog, fs);
+	p_link_program(g_quad_prog);
+	p_get_program_iv(g_quad_prog, GL_LINK_STATUS, &ok);
+	if (!ok) {
+		ahb_log("[ahb] 着色器程序链接失败");
+		g_quad_prog = 0;
+		return 0;
+	}
+
+	p_gen_buffer(1, &g_quad_vbo);
+	p_bind_buffer(GL_ARRAY_BUFFER, g_quad_vbo);
+	/* 三角形条：左下、右下、左上、右上（pos x,y + uv u,v）。
+	 * 源纹理由 glCopyTexSubImage2D 取得，Y 方向已倒置，这里再翻回来。 */
+	const float verts[] = {
+		-1.0f, -1.0f, 0.0f, 1.0f,
+		1.0f,  -1.0f, 1.0f, 1.0f,
+		-1.0f, 1.0f,  0.0f, 0.0f,
+		1.0f,  1.0f,  1.0f, 0.0f,
+	};
+	p_buffer_data(GL_ARRAY_BUFFER, (long)sizeof(verts), verts, GL_STATIC_DRAW);
+	p_bind_buffer(GL_ARRAY_BUFFER, 0);
+	g_loc_pos = p_get_attrib_loc ? p_get_attrib_loc(g_quad_prog, "aPos") : -1;
+	g_loc_uv = p_get_attrib_loc ? p_get_attrib_loc(g_quad_prog, "aUv") : -1;
+	g_loc_tex = p_get_uniform_loc ? p_get_uniform_loc(g_quad_prog, "uTex") : -1;
+	if (g_loc_pos < 0 || g_loc_uv < 0 || g_loc_tex < 0) {
+		ahb_log("[ahb] 着色器属性/统一变量定位失败");
+		return 0;
+	}
+	return 1;
+}
+
 int obs_ahb_send_frame(int src_w, int src_h, unsigned long long timestamp_ns)
 {
 	(void)timestamp_ns;
@@ -273,10 +520,13 @@ int obs_ahb_send_frame(int src_w, int src_h, unsigned long long timestamp_ns)
 	const int slot = g_slot;
 	g_slot ^= 1;
 
-	p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, 0);
-	p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_fbo[slot]);
-	p_blit(0, 0, src_w, src_h, 0, g_height, g_width, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-	p_bind_fbo(GL_FRAMEBUFFER, 0);
+	if (!draw_into_slot(slot, src_w, src_h)) {
+		/* 着色器不可用：退回 blit（大概率仍是黑，但不至于崩） */
+		p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, 0);
+		p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_fbo[slot]);
+		p_blit(0, 0, src_w, src_h, 0, g_height, g_width, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+		p_bind_fbo(GL_FRAMEBUFFER, 0);
+	}
 
 	if (!g_pixel_checked && p_read) {
 		g_pixel_checked = 1;

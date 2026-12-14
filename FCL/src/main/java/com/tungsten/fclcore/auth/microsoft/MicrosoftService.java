@@ -138,16 +138,46 @@ public class MicrosoftService {
         try {
             // Authenticate with XBox Live
             progressCallback.onProgressChanged(STAGE_XBOX);
-            xboxResponse = HttpRequest
-                    .POST("https://user.auth.xboxlive.com/user/authenticate")
-                    .json(mapOf(
-                            pair("Properties",
-                                    mapOf(pair("AuthMethod", "RPS"), pair("SiteName", "user.auth.xboxlive.com"),
-                                            pair("RpsTicket", "d=" + liveAccessToken))),
-                            pair("RelyingParty", "http://auth.xboxlive.com"), pair("TokenType", "JWT")))
-                    .retry(5)
-                    .accept("application/json")
-                    .getJson(XBoxLiveAuthenticationResponse.class);
+            try {
+                xboxResponse = HttpRequest
+                        .POST("https://user.auth.xboxlive.com/user/authenticate")
+                        .json(mapOf(
+                                pair("Properties",
+                                        mapOf(pair("AuthMethod", "RPS"), pair("SiteName", "user.auth.xboxlive.com"),
+                                                pair("RpsTicket", "d=" + liveAccessToken))),
+                                pair("RelyingParty", "http://auth.xboxlive.com"), pair("TokenType", "JWT")))
+                        .retry(5)
+                        .accept("application/json")
+                        .getJson(XBoxLiveAuthenticationResponse.class);
+            } catch (ResponseCodeException e) {
+                // 诊断：XBL 401 的响应体带具体错误码（如 2148916233 无 Xbox 账号、2148916238 儿童账号限制），
+                // 光看状态码无法定性。这里重发一次并落盘，供排查。
+                if (e.getResponseCode() == 401) {
+                    try {
+                        String body = HttpRequest
+                                .POST("https://user.auth.xboxlive.com/user/authenticate")
+                                .json(mapOf(
+                                        pair("Properties",
+                                                mapOf(pair("AuthMethod", "RPS"),
+                                                        pair("SiteName", "user.auth.xboxlive.com"),
+                                                        pair("RpsTicket", "d=" + liveAccessToken))),
+                                        pair("RelyingParty", "http://auth.xboxlive.com"), pair("TokenType", "JWT")))
+                                .retry(1)
+                                .accept("application/json")
+                                .ignoreHttpCode()
+                                .getString();
+                        String msg = "[XBL-401] " + body;
+                        LOG.log(Level.WARNING, msg);
+                        try (java.io.FileWriter fw = new java.io.FileWriter(
+                                "/storage/emulated/0/FCL/oauth_debug.txt", true)) {
+                            fw.write(msg + System.lineSeparator());
+                        }
+                    } catch (Throwable ignored) {
+                        // 诊断失败不影响主流程
+                    }
+                }
+                throw e;
+            }
 
             uhs = getUhs(xboxResponse, null);
 

@@ -254,6 +254,17 @@ static int load_gl(void)
 	p_fbo_texture = (cap_fbo_tex_fn)load_sym(handle, "glFramebufferTexture2D");
 	p_check_fbo = (cap_check_fbo_fn)load_sym(handle, "glCheckFramebufferStatus");
 	p_blit = (cap_blit_fn)load_sym_opt(handle, "glBlitFramebufferEXT");
+	if (p_blit == NULL) {
+		/* 扩展函数只能经 eglGetProcAddress 取。 */
+		void *egl = dlopen("libEGL.so", RTLD_LAZY);
+		if (egl != NULL) {
+			void *(*get_proc)(const char *) = (void *(*)(const char *))dlsym(egl, "eglGetProcAddress");
+			if (get_proc != NULL)
+				p_blit = (cap_blit_fn)get_proc("glBlitFramebufferEXT");
+		}
+		if (p_blit == NULL)
+			cap_log("[obs_capture] 取不到 glBlitFramebufferEXT，GPU 缩放与零拷贝不可用");
+	}
 
 	if (p_read_pixels == NULL || p_pixel_store == NULL || p_get_int == NULL) {
 		g_gl_state = -1;

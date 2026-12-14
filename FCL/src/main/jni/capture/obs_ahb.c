@@ -109,6 +109,13 @@ static void ahb_log(const char *fmt, ...)
 	vsnprintf(line, sizeof(line), fmt, args);
 	va_end(args);
 	__android_log_print(ANDROID_LOG_INFO, TAG, "%s", line);
+
+	/* 同时落盘：用户拿不到 logcat，只能看这个文件。 */
+	FILE *fp = fopen("/storage/emulated/0/FCL/obs_capture.log", "a");
+	if (fp) {
+		fprintf(fp, "%s\n", line);
+		fclose(fp);
+	}
 }
 
 static int load_syms(void)

@@ -139,10 +139,26 @@ static int load_syms(void)
 	p_tex_param = (p_gl_tex_param_t)dlsym(gles, "glTexParameteri");
 	p_fbo_tex = (p_gl_fbo_tex_t)dlsym(gles, "glFramebufferTexture2D");
 	p_check_fbo = (p_gl_check_t)dlsym(gles, "glCheckFramebufferStatus");
+	/* GLES 扩展函数不在 .so 的导出符号表里，必须经 eglGetProcAddress 取；
+	 * 之前用 dlsym 拿到 NULL，导致 blit 与零拷贝全部回落。 */
+	typedef void *(*p_get_proc_t)(const char *);
+	p_get_proc_t get_proc = (p_get_proc_t)dlsym(egl, "eglGetProcAddress");
+
 	p_blit = (p_gl_blit_t)dlsym(gles, "glBlitFramebufferEXT");
+	if (!p_blit && get_proc)
+		p_blit = (p_gl_blit_t)get_proc("glBlitFramebufferEXT");
+
 	p_egl_image_tex = (p_gl_egl_image_tex_t)dlsym(gles, "glEGLImageTargetTexture2DOES");
+	if (!p_egl_image_tex && get_proc)
+		p_egl_image_tex = (p_gl_egl_image_tex_t)get_proc("glEGLImageTargetTexture2DOES");
+
 	p_egl_create_image = (p_egl_create_image_t)dlsym(egl, "eglCreateImageKHR");
+	if (!p_egl_create_image && get_proc)
+		p_egl_create_image = (p_egl_create_image_t)get_proc("eglCreateImageKHR");
+
 	p_egl_native_buffer = (p_egl_native_buffer_t)dlsym(egl, "eglGetNativeClientBufferANDROID");
+	if (!p_egl_native_buffer && get_proc)
+		p_egl_native_buffer = (p_egl_native_buffer_t)get_proc("eglGetNativeClientBufferANDROID");
 
 	if (!p_gen_tex || !p_gen_fbo || !p_bind_tex || !p_bind_fbo || !p_tex_param || !p_fbo_tex ||
 	    !p_check_fbo || !p_blit || !p_egl_image_tex || !p_egl_create_image || !p_egl_native_buffer) {

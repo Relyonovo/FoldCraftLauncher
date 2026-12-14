@@ -259,8 +259,13 @@ static int load_gl(void)
 		void *egl = dlopen("libEGL.so", RTLD_LAZY);
 		if (egl != NULL) {
 			void *(*get_proc)(const char *) = (void *(*)(const char *))dlsym(egl, "eglGetProcAddress");
-			if (get_proc != NULL)
+			if (get_proc != NULL) {
 				p_blit = (cap_blit_fn)get_proc("glBlitFramebufferEXT");
+				if (p_blit == NULL)
+					p_blit = (cap_blit_fn)get_proc("glBlitFramebufferNV");
+				if (p_blit == NULL)
+					p_blit = (cap_blit_fn)get_proc("glBlitFramebuffer");
+			}
 		}
 		if (p_blit == NULL)
 			cap_log("[obs_capture] 取不到 glBlitFramebufferEXT，GPU 缩放与零拷贝不可用");

@@ -29,6 +29,8 @@ public class FCLApp extends Application implements Application.ActivityLifecycle
         // enabledStrictMode();
         super.onCreate();
         this.registerActivityLifecycleCallbacks(this);
+        // 零拷贝宿主：分配 HardwareBuffer 并在后台线程把帧句柄递给 OBS
+        com.tungsten.fcl.FclAhbHost.start();
 //        PerfUtil.install();
     }
 

@@ -144,9 +144,26 @@ static int load_syms(void)
 	typedef void *(*p_get_proc_t)(const char *);
 	p_get_proc_t get_proc = (p_get_proc_t)dlsym(egl, "eglGetProcAddress");
 
+	/* 依次尝试：EXT 扩展、NV 扩展、ES3 核心入口。 */
 	p_blit = (p_gl_blit_t)dlsym(gles, "glBlitFramebufferEXT");
 	if (!p_blit && get_proc)
 		p_blit = (p_gl_blit_t)get_proc("glBlitFramebufferEXT");
+	if (!p_blit && get_proc)
+		p_blit = (p_gl_blit_t)get_proc("glBlitFramebufferNV");
+	if (!p_blit && get_proc)
+		p_blit = (p_gl_blit_t)get_proc("glBlitFramebuffer");
+	if (!p_blit && get_proc)
+		p_blit = (p_gl_blit_t)dlsym(gles, "glBlitFramebuffer");
+
+	{
+		typedef const unsigned char *(*p_get_string_t)(unsigned int);
+		p_get_string_t get_string = (p_get_string_t)dlsym(gles, "glGetString");
+		if (get_string) {
+			const char *ver = (const char *)get_string(0x1F02); /* GL_VERSION */
+			const char *ren = (const char *)get_string(0x1F01); /* GL_RENDERER */
+			ahb_log("[ahb] GL_VERSION=%s GL_RENDERER=%s", ver ? ver : "?", ren ? ren : "?");
+		}
+	}
 
 	p_egl_image_tex = (p_gl_egl_image_tex_t)dlsym(gles, "glEGLImageTargetTexture2DOES");
 	if (!p_egl_image_tex && get_proc)

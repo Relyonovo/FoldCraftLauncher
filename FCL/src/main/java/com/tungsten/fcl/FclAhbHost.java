@@ -36,9 +36,9 @@ public final class FclAhbHost {
             System.loadLibrary("fcl");
             HardwareBuffer[] buffers = new HardwareBuffer[2];
             for (int i = 0; i < buffers.length; i++) {
+                // Java 的 HardwareBuffer 没有 USAGE_GPU_FRAMEBUFFER 常量，用 native 同名值 0x200。
                 buffers[i] = HardwareBuffer.create(WIDTH, HEIGHT, HardwareBuffer.RGBA_8888, 1,
-                        HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
-                                | HardwareBuffer.USAGE_GPU_FRAMEBUFFER);
+                        HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE | 0x200L);
                 nativeRegister(i, buffers[i]);
             }
 

@@ -137,7 +137,9 @@ public class OAuth {
                 tokenResponse = HttpRequest.POST(tokenURL)
                         .form(
                                 pair("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                                pair("code", deviceTokenResponse.deviceCode),
+                                // 设备码换令牌的参数名是 device_code；写成 code 会拿到无效令牌，
+                                // 表现为随后 XBL 401 且响应体为空。
+                                pair("device_code", deviceTokenResponse.deviceCode),
                                 pair("client_id", options.callback.getClientId()))
                         .ignoreHttpCode()
                         .retry(5)

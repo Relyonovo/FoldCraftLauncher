@@ -7,6 +7,8 @@
  * 双缓冲轮换，避免 OBS 正在采样的那块被下一帧立刻覆盖。
  */
 #include <android/hardware_buffer.h>
+#include <android/hardware_buffer_jni.h>
+#include <jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -15,8 +17,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 #include "obs_ahb.h"
@@ -83,23 +83,15 @@ static p_egl_native_buffer_t p_egl_native_buffer;
 #define AHB_SLOTS 2
 
 static int g_ready;
-static int g_fd = -1;
+static JavaVM *g_vm;
+static jclass g_bridge;
+static jmethodID g_send_frame;
 static int g_width;
 static int g_height;
 static int g_slot;
 static AHardwareBuffer *g_ahb[AHB_SLOTS];
 static gl_uint_t g_tex[AHB_SLOTS];
 static gl_uint_t g_fbo[AHB_SLOTS];
-
-struct ahb_header {
-	uint32_t magic;
-	uint32_t version;
-	uint32_t width;
-	uint32_t height;
-	uint32_t stride;
-	uint32_t payload;
-	uint64_t timestamp_ns;
-};
 
 static void ahb_log(const char *fmt, ...)
 {
@@ -186,26 +178,6 @@ static int load_syms(void)
 	return 1;
 }
 
-static int connect_socket(void)
-{
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0)
-		return -1;
-
-	struct sockaddr_un addr;
-	memset(&addr, 0, sizeof(addr));
-	addr.sun_family = AF_UNIX;
-	addr.sun_path[0] = '\0'; /* abstract namespace */
-	memcpy(addr.sun_path + 1, AHB_SOCKET_NAME, strlen(AHB_SOCKET_NAME));
-
-	const socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(AHB_SOCKET_NAME));
-	if (connect(fd, (struct sockaddr *)&addr, len) != 0) {
-		close(fd);
-		return -1;
-	}
-	return fd;
-}
-
 static egl_display_t current_display(void)
 {
 	typedef egl_display_t (*p_get_display_t)(void);
@@ -266,6 +238,39 @@ static int create_slot(int slot)
 	return 1;
 }
 
+static int jni_ready(void)
+{
+	if (g_bridge && g_send_frame)
+		return 1;
+	if (!g_vm) {
+		JNIEnv *probe = NULL;
+		if (JNI_GetCreatedJavaVMs(&g_vm, 1, NULL) != JNI_OK || !g_vm)
+			return 0;
+		(void)probe;
+	}
+
+	JNIEnv *env = NULL;
+	if ((*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
+		if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK)
+			return 0;
+	}
+
+	jclass local = (*env)->FindClass(env, "com/tungsten/fcl/FclObsBridge");
+	if (!local) {
+		(*env)->ExceptionClear(env);
+		return 0;
+	}
+	g_bridge = (jclass)(*env)->NewGlobalRef(env, local);
+	(*env)->DeleteLocalRef(env, local);
+	g_send_frame = (*env)->GetStaticMethodID(env, g_bridge, "sendFrame",
+						 "(Landroid/hardware/HardwareBuffer;II)V");
+	if (!g_send_frame) {
+		(*env)->ExceptionClear(env);
+		return 0;
+	}
+	return 1;
+}
+
 int obs_ahb_ready(void)
 {
 	return g_ready;
@@ -281,18 +286,13 @@ int obs_ahb_start(int width, int height)
 
 	if (!load_syms())
 		return 0;
-
-	if (g_fd < 0) {
-		g_fd = connect_socket();
-		if (g_fd < 0) {
-			static int logged;
-			if (!logged) {
-				ahb_log("[ahb] 连接 OBS 的 unix socket 失败（%s），回落到 TCP 回读", strerror(errno));
-				logged = 1;
-			}
-			return 0;
+	if (!jni_ready()) {
+		static int logged;
+		if (!logged) {
+			ahb_log("[ahb] JNI 桥不可用（找不到 FclObsBridge），回落到 TCP 回读");
+			logged = 1;
 		}
-		ahb_log("[ahb] 已连接 OBS 零拷贝通道");
+		return 0;
 	}
 
 	for (int i = 0; i < AHB_SLOTS; i++) {
@@ -304,8 +304,6 @@ int obs_ahb_start(int width, int height)
 					g_ahb[j] = NULL;
 				}
 			}
-			close(g_fd);
-			g_fd = -1;
 			return 0;
 		}
 	}
@@ -328,20 +326,23 @@ int obs_ahb_send_frame(int src_w, int src_h, unsigned long long timestamp_ns)
 	p_blit(0, 0, src_w, src_h, 0, g_height, g_width, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 	p_bind_fbo(GL_FRAMEBUFFER, 0);
 
-	struct ahb_header hdr;
-	memset(&hdr, 0, sizeof(hdr));
-	hdr.magic = AHB_MAGIC;
-	hdr.version = AHB_VERSION;
-	hdr.width = (uint32_t)g_width;
-	hdr.height = (uint32_t)g_height;
-	hdr.stride = (uint32_t)g_width * 4u;
-	hdr.timestamp_ns = timestamp_ns;
+	JNIEnv *env = NULL;
+	if ((*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
+		if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK)
+			return 0;
+	}
 
-	if (send(g_fd, &hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr))
+	jobject handle = AHardwareBuffer_toHardwareBuffer(env, g_ahb[slot]);
+	if (!handle)
 		return 0;
-	if (AHardwareBuffer_sendHandleToUnixSocket(g_ahb[slot], g_fd) != 0) {
-		ahb_log("[ahb] 发送句柄失败（%s）", strerror(errno));
+	(*env)->CallStaticVoidMethod(env, g_bridge, g_send_frame, handle, (jint)g_width,
+				     (jint)g_height);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		(*env)->DeleteLocalRef(env, handle);
 		return 0;
 	}
+	(*env)->DeleteLocalRef(env, handle);
+	(void)timestamp_ns;
 	return 1;
 }

@@ -58,6 +58,9 @@ typedef void (*p_gl_blit_t)(gl_int_t, gl_int_t, gl_int_t, gl_int_t, gl_int_t, gl
 typedef void (*p_gl_egl_image_tex_t)(gl_enum_t, void *);
 typedef egl_image_t (*p_egl_create_image_t)(egl_display_t, void *, egl_int_t, void *, const int *);
 typedef void *(*p_egl_native_buffer_t)(AHardwareBuffer *);
+typedef void (*p_gl_read_t)(gl_int_t, gl_int_t, gl_sizei_t, gl_sizei_t, gl_enum_t, gl_enum_t, void *);
+static p_gl_read_t p_read;
+static int g_pixel_checked;
 
 static p_gl_gen_t p_gen_tex;
 static p_gl_gen_t p_gen_fbo;
@@ -147,6 +150,7 @@ static int load_syms(void)
 	if (!p_egl_create_image && get_proc)
 		p_egl_create_image = (p_egl_create_image_t)get_proc("eglCreateImageKHR");
 
+	p_read = (p_gl_read_t)dlsym(gles, "glReadPixels");
 	p_egl_native_buffer = (p_egl_native_buffer_t)dlsym(egl, "eglGetNativeClientBufferANDROID");
 	if (!p_egl_native_buffer && get_proc)
 		p_egl_native_buffer = (p_egl_native_buffer_t)get_proc("eglGetNativeClientBufferANDROID");
@@ -273,6 +277,16 @@ int obs_ahb_send_frame(int src_w, int src_h, unsigned long long timestamp_ns)
 	p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_fbo[slot]);
 	p_blit(0, 0, src_w, src_h, 0, g_height, g_width, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 	p_bind_fbo(GL_FRAMEBUFFER, 0);
+
+	if (!g_pixel_checked && p_read) {
+		g_pixel_checked = 1;
+		p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, g_fbo[slot]);
+		unsigned char px[4] = {0, 0, 0, 0};
+		p_read(g_width / 2, g_height / 2, 1, 1, 0x1908 /* GL_RGBA */, 0x1401 /* UNSIGNED_BYTE */,
+		       px);
+		p_bind_fbo(GL_FRAMEBUFFER, 0);
+		ahb_log("[ahb] blit 后中心像素 RGBA=%u,%u,%u,%u", px[0], px[1], px[2], px[3]);
+	}
 
 	g_ipc->slot = (uint32_t)slot;
 	__atomic_add_fetch(&g_ipc->seq, 1, __ATOMIC_RELEASE);

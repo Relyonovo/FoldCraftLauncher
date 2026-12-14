@@ -489,7 +489,15 @@ void obs_capture_on_swap(void)
 		return;
 
 	/* 优先走零拷贝：直接交句柄给 OBS，像素不回 CPU。失败则回落到回读路径。 */
-	if (obs_ahb_start(dw, dh) && obs_ahb_send_frame(sw, sh, now)) {
+	const int ahb_ok = obs_ahb_start(dw, dh) && obs_ahb_send_frame(sw, sh, now);
+	if (!ahb_ok) {
+		static int ahb_fallback_logged;
+		if (!ahb_fallback_logged) {
+			cap_log("[obs_capture] 零拷贝不可用，已回落到 CPU 回读路径（原因见上方 [ahb] 行）");
+			ahb_fallback_logged = 1;
+		}
+	}
+	if (ahb_ok) {
 		g_last_send_ns = now;
 		static unsigned long long ahb_frames;
 		ahb_frames++;

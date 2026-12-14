@@ -55,6 +55,7 @@ add_library(
         fcl
         SHARED
         fcl/fcl_loader.c
+        fcl/obs_ahb_bridge.c
 )
 
 target_include_directories(

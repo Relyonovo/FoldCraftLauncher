@@ -243,10 +243,16 @@ static int jni_ready(void)
 	if (g_bridge && g_send_frame)
 		return 1;
 	if (!g_vm) {
-		JNIEnv *probe = NULL;
-		if (JNI_GetCreatedJavaVMs(&g_vm, 1, NULL) != JNI_OK || !g_vm)
+		/* 不链接 libnativehelper：在 app_process 宿主里用 dlsym 取运行时符号。 */
+		typedef jint (*get_vms_t)(JavaVM **, jsize, jsize *);
+		get_vms_t get_vms = (get_vms_t)dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs");
+		if (get_vms == NULL) {
+			ahb_log("[ahb] 找不到 JNI_GetCreatedJavaVMs");
 			return 0;
-		(void)probe;
+		}
+		jsize count = 0;
+		if (get_vms(&g_vm, 1, &count) != JNI_OK || !g_vm || count <= 0)
+			return 0;
 	}
 
 	JNIEnv *env = NULL;

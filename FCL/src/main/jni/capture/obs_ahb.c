@@ -34,6 +34,8 @@ typedef void *egl_image_t;
 typedef int egl_int_t;
 
 #define GL_TEXTURE_2D 0x0DE1
+#define GL_RGBA 0x1908
+#define GL_UNSIGNED_BYTE 0x1401
 #define GL_TEXTURE_MIN_FILTER 0x2801
 #define GL_TEXTURE_MAG_FILTER 0x2800
 #define GL_LINEAR 0x2601
@@ -147,6 +149,42 @@ static gl_int_t g_loc_uv = -1;
 static gl_int_t g_loc_tex = -1;
 
 /* 把当前默认帧缓冲拷进普通纹理，再用四边形画进共享缓冲（blit 对 EGLImage 无效）。 */
+static p_gl_gen_t p_gen_tex;
+static p_gl_gen_t p_gen_fbo;
+static p_gl_bind_t p_bind_tex;
+static p_gl_bind_t p_bind_fbo;
+static p_gl_tex_param_t p_tex_param;
+static p_gl_fbo_tex_t p_fbo_tex;
+static p_gl_check_t p_check_fbo;
+static p_gl_blit_t p_blit;
+static p_gl_egl_image_tex_t p_egl_image_tex;
+static p_egl_create_image_t p_egl_create_image;
+static p_egl_native_buffer_t p_egl_native_buffer;
+
+#define AHB_SLOTS 2
+
+struct fcl_ahb_ipc {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t width;
+	uint32_t height;
+	volatile uint32_t ready;
+	volatile uint32_t slot;
+	volatile uint64_t seq;
+	volatile uint64_t ptr[2];
+};
+
+static int g_ready;
+static int g_width;
+static int g_height;
+static int g_slot;
+static struct fcl_ahb_ipc *g_ipc;
+static gl_uint_t g_tex[AHB_SLOTS];
+static gl_uint_t g_fbo[AHB_SLOTS];
+static AHardwareBuffer *g_ahb[AHB_SLOTS];
+
+static int setup_quad(void);
+
 static int draw_into_slot(int slot, int src_w, int src_h)
 {
 	if (!setup_quad() || !p_copy_tex_sub || !p_use_program || !p_bind_buffer ||
@@ -205,40 +243,6 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 	p_viewport(prev_vp[0], prev_vp[1], (gl_sizei_t)prev_vp[2], (gl_sizei_t)prev_vp[3]);
 	return 1;
 }
-
-static p_gl_gen_t p_gen_tex;
-static p_gl_gen_t p_gen_fbo;
-static p_gl_bind_t p_bind_tex;
-static p_gl_bind_t p_bind_fbo;
-static p_gl_tex_param_t p_tex_param;
-static p_gl_fbo_tex_t p_fbo_tex;
-static p_gl_check_t p_check_fbo;
-static p_gl_blit_t p_blit;
-static p_gl_egl_image_tex_t p_egl_image_tex;
-static p_egl_create_image_t p_egl_create_image;
-static p_egl_native_buffer_t p_egl_native_buffer;
-
-#define AHB_SLOTS 2
-
-struct fcl_ahb_ipc {
-	uint32_t magic;
-	uint32_t version;
-	uint32_t width;
-	uint32_t height;
-	volatile uint32_t ready;
-	volatile uint32_t slot;
-	volatile uint64_t seq;
-	volatile uint64_t ptr[2];
-};
-
-static int g_ready;
-static int g_width;
-static int g_height;
-static int g_slot;
-static struct fcl_ahb_ipc *g_ipc;
-static gl_uint_t g_tex[AHB_SLOTS];
-static gl_uint_t g_fbo[AHB_SLOTS];
-static AHardwareBuffer *g_ahb[AHB_SLOTS];
 
 static void ahb_log(const char *fmt, ...)
 {

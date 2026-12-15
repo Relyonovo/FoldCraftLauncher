@@ -26,6 +26,7 @@ public final class FclAhbHost {
     private static native long nativeSeq();
     private static native int nativeSlot();
     private static native int nativeTakeFence(int slot);
+    private static native void nativeResetSession();
     private static native void nativeCloseFd(int fd);
 
     public static synchronized void start() {
@@ -40,6 +41,8 @@ public final class FclAhbHost {
     private static void loop() {
         try {
             System.loadLibrary("fcl");
+            /* 清掉上次会话留下的 seq/指针：否则开机就会把旧缓冲当新帧发出去（那帧没有 fence）。 */
+            nativeResetSession();
             HardwareBuffer[] buffers = null;
             int aw = 0, ah = 0;
             long lastSeq = 0;

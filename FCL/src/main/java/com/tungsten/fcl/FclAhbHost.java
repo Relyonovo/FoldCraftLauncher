@@ -26,6 +26,7 @@ public final class FclAhbHost {
     private static native long nativeSeq();
     private static native int nativeSlot();
     private static native int nativeTakeFence(int slot);
+    private static native void nativeCloseFd(int fd);
 
     public static synchronized void start() {
         if (started)
@@ -50,9 +51,9 @@ public final class FclAhbHost {
                     nativeBeginRealloc();
                     HardwareBuffer[] next = new HardwareBuffer[SLOT_COUNT];
                     for (int i = 0; i < SLOT_COUNT; i++) {
+                        /* 0x200 = AHardwareBuffer_UsageFlags.GPU_FRAMEBUFFER（Java 侧没有这个常量） */
                         next[i] = HardwareBuffer.create(ww, wh, HardwareBuffer.RGBA_8888, 1,
-                                HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
-                                        | HardwareBuffer.USAGE_GPU_FRAMEBUFFER);
+                                HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE | 0x200);
                         nativeRegister(i, next[i]);
                     }
                     nativePublish(ww, wh);
@@ -75,13 +76,11 @@ public final class FclAhbHost {
                 ParcelFileDescriptor pfd = null;
                 if (fence >= 0) {
                     try {
-                        pfd = ParcelFileDescriptor.adoptFd(fence);
+                        pfd = ParcelFileDescriptor.fromFd(fence);
                     } catch (Throwable t) {
-                        try {
-                            android.system.Os.close(fence);
-                        } catch (Throwable ignored) {
-                        }
+                        pfd = null;
                     }
+                    nativeCloseFd(fence);
                 }
                 FclObsBridge.sendFrame(buffers[slot], aw, ah, pfd);
                 if (pfd != null) {

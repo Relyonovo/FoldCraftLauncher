@@ -181,7 +181,6 @@ static p_gl_copy_tex_sub_t p_copy_tex_sub;
 static gl_uint_t g_quad_prog;
 static gl_uint_t g_quad_vbo;
 static gl_uint_t g_scale_tex;
-static gl_uint_t g_scale_fbo;
 static int g_scale_w;
 static int g_scale_h;
 static gl_int_t g_loc_pos = -1;
@@ -356,8 +355,8 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 		p_disable(GL_CULL_FACE);
 	}
 
-	/* 默认帧缓冲 → 普通纹理：用 blit 直接缩放到 AHB 尺寸（blit 直接写 EGLImage 的 FBO 不生效）。
-	 * 相比 glCopyTexSubImage2D 整屏拷贝，中间的读写从源尺寸降到目标尺寸。 */
+	/* 回退到已验证的 copy 路径：当前 READ 帧缓冲 → 普通纹理（整屏），再由 quad 缩放进 AHB。
+	 * blit 缩放（源 draw/read 都试过，GL 无报错但读回全黑）在 FCL 的 GL4ES 上下文里没跑通。 */
 	if (!g_scale_tex) {
 		p_gen_tex(1, &g_scale_tex);
 		p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
@@ -365,38 +364,13 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	}
 	p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
-	if (g_scale_w != g_width || g_scale_h != g_height) {
-		p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)g_width, (gl_sizei_t)g_height, 0,
+	if (g_scale_w != src_w || g_scale_h != src_h) {
+		p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)src_w, (gl_sizei_t)src_h, 0,
 			    GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		g_scale_w = g_width;
-		g_scale_h = g_height;
+		g_scale_w = src_w;
+		g_scale_h = src_h;
 	}
-	if (!g_scale_fbo) {
-		p_gen_fbo(1, &g_scale_fbo);
-		p_bind_fbo(GL_FRAMEBUFFER, g_scale_fbo);
-		p_fbo_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_scale_tex, 0);
-		if (p_check_fbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-			p_bind_fbo(GL_FRAMEBUFFER, 0);
-			ahb_log("[ahb] 缩放 FBO 不完整");
-			return 0;
-		}
-	}
-	/* 源必须是「当前绑定的帧缓冲」（GL4ES 在 swap 时绑的不一定是 0，旧 copy 路径就是读它）；
-	 * 固定读 0 会读到空的窗口背缓冲。 */
-	if (g_frames_sent < 3 && p_get_error) {
-		for (int i = 0; i < 8; i++)
-			if (p_get_error() == 0)
-				break;
-	}
-	p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (gl_uint_t)prev_read_fbo);
-	p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_scale_fbo);
-	p_blit(0, 0, src_w, src_h, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-	if (g_frames_sent < 3 && p_get_error) {
-		const gl_enum_t blit_err = p_get_error();
-		if (g_frames_sent == 0)
-			ahb_log("[ahb] blit 缩放首帧：源 FBO draw=%d read=%d，glGetError=0x%x",
-				(int)prev_fbo, (int)prev_read_fbo, (unsigned)blit_err);
-	}
+	p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (gl_sizei_t)src_w, (gl_sizei_t)src_h);
 
 	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
 	p_viewport(0, 0, (gl_sizei_t)g_width, (gl_sizei_t)g_height);

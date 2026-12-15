@@ -371,9 +371,22 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 			return 0;
 		}
 	}
-	p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, 0);
+	/* 源必须是「当前绑定的帧缓冲」（GL4ES 在 swap 时绑的不一定是 0，旧 copy 路径就是读它）；
+	 * 固定读 0 会读到空的窗口背缓冲。 */
+	if (g_frames_sent < 3 && p_get_error) {
+		for (int i = 0; i < 8; i++)
+			if (p_get_error() == 0)
+				break;
+	}
+	p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (gl_uint_t)prev_fbo);
 	p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_scale_fbo);
 	p_blit(0, 0, src_w, src_h, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+	if (g_frames_sent < 3 && p_get_error) {
+		const gl_enum_t blit_err = p_get_error();
+		if (g_frames_sent == 0)
+			ahb_log("[ahb] blit 缩放首帧：源 FBO=%d，glGetError=0x%x", (int)prev_fbo,
+				(unsigned)blit_err);
+	}
 
 	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
 	p_viewport(0, 0, (gl_sizei_t)g_width, (gl_sizei_t)g_height);

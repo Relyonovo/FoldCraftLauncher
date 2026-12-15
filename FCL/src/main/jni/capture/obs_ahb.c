@@ -11,11 +11,14 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "obs_ahb.h"
@@ -23,6 +26,7 @@
 #define TAG "OBSAHB"
 #define FCL_AHB_IPC_PATH "/storage/emulated/0/FCL/obs_ahb_ipc.bin"
 #define FCL_AHB_MAGIC 0x46434C41u /* 'FCLA' */
+#define FCL_AHB_VERSION 2u
 
 /* GL 最小类型 */
 typedef unsigned int gl_enum_t;
@@ -49,6 +53,8 @@ typedef int egl_int_t;
 #define EGL_NATIVE_BUFFER_ANDROID 0x3140
 #define EGL_IMAGE_PRESERVED_KHR 0x30D2
 #define EGL_NONE 0x3038
+#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
+#define EGL_NO_NATIVE_FENCE_FD_ANDROID (-1)
 
 typedef void (*p_gl_gen_t)(gl_sizei_t, gl_uint_t *);
 typedef void (*p_gl_get_int_t)(gl_enum_t, gl_int_t *);
@@ -68,6 +74,19 @@ typedef egl_image_t (*p_egl_create_image_t)(egl_display_t, void *, egl_int_t, vo
 typedef void *(*p_egl_native_buffer_t)(AHardwareBuffer *);
 typedef void (*p_gl_read_t)(gl_int_t, gl_int_t, gl_sizei_t, gl_sizei_t, gl_enum_t, gl_enum_t, void *);
 static p_gl_read_t p_read;
+
+/* EGL native fence（GPU 写完 → OBS 再读） */
+typedef void *egl_sync_t;
+typedef egl_sync_t (*p_egl_create_sync_t)(egl_display_t, gl_enum_t, const int *);
+typedef gl_int_t (*p_egl_dup_fence_t)(egl_display_t, egl_sync_t);
+typedef void (*p_egl_destroy_sync_t)(egl_display_t, egl_sync_t);
+typedef egl_display_t (*p_egl_get_display_fn_t)(void);
+typedef void (*p_gl_flush_t)(void);
+static p_egl_create_sync_t p_egl_create_sync;
+static p_egl_dup_fence_t p_egl_dup_fence;
+static p_egl_destroy_sync_t p_egl_destroy_sync;
+static p_egl_get_display_fn_t p_egl_get_display;
+static p_gl_flush_t p_gl_flush;
 
 /* 状态保存/恢复与探针所需 */
 typedef void (*p_gl_get_attrib_iv_t)(gl_uint_t, gl_enum_t, gl_int_t *);
@@ -160,7 +179,10 @@ static p_gl_copy_tex_sub_t p_copy_tex_sub;
 
 static gl_uint_t g_quad_prog;
 static gl_uint_t g_quad_vbo;
-static gl_uint_t g_copy_tex;
+static gl_uint_t g_scale_tex;
+static gl_uint_t g_scale_fbo;
+static int g_scale_w;
+static int g_scale_h;
 static gl_int_t g_loc_pos = -1;
 static gl_int_t g_loc_uv = -1;
 static gl_int_t g_loc_tex = -1;
@@ -178,7 +200,7 @@ static p_gl_egl_image_tex_t p_egl_image_tex;
 static p_egl_create_image_t p_egl_create_image;
 static p_egl_native_buffer_t p_egl_native_buffer;
 
-#define AHB_SLOTS 2
+#define AHB_SLOTS 3
 
 struct fcl_ahb_ipc {
 	uint32_t magic;
@@ -188,7 +210,11 @@ struct fcl_ahb_ipc {
 	volatile uint32_t ready;
 	volatile uint32_t slot;
 	volatile uint64_t seq;
-	volatile uint64_t ptr[2];
+	uint32_t gen;
+	uint32_t want_w;
+	uint32_t want_h;
+	volatile uint64_t ptr[AHB_SLOTS];
+	volatile int32_t fence_fd[AHB_SLOTS];
 };
 
 static int g_ready;
@@ -200,8 +226,6 @@ static gl_uint_t g_tex[AHB_SLOTS];
 static gl_uint_t g_fbo[AHB_SLOTS];
 static AHardwareBuffer *g_ahb[AHB_SLOTS];
 
-static int g_copy_w;
-static int g_copy_h;
 static gl_uint_t g_probe_tex;
 static gl_uint_t g_probe_fbo;
 static int g_probe_next;
@@ -322,25 +346,40 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 		p_disable(GL_CULL_FACE);
 	}
 
-	if (!g_copy_tex)
-		p_gen_tex(1, &g_copy_tex);
-	p_bind_tex(GL_TEXTURE_2D, g_copy_tex);
-	if (g_copy_w != src_w || g_copy_h != src_h) {
-		/* 只在尺寸变化时重新分配存储，而不是每帧 glTexImage2D 重新分配。 */
-		p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)src_w, (gl_sizei_t)src_h, 0,
-			    GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	/* 默认帧缓冲 → 普通纹理：用 blit 直接缩放到 AHB 尺寸（blit 直接写 EGLImage 的 FBO 不生效）。
+	 * 相比 glCopyTexSubImage2D 整屏拷贝，中间的读写从源尺寸降到目标尺寸。 */
+	if (!g_scale_tex) {
+		p_gen_tex(1, &g_scale_tex);
+		p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
 		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		g_copy_w = src_w;
-		g_copy_h = src_h;
 	}
-	p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (gl_sizei_t)src_w, (gl_sizei_t)src_h);
+	p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
+	if (g_scale_w != g_width || g_scale_h != g_height) {
+		p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)g_width, (gl_sizei_t)g_height, 0,
+			    GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		g_scale_w = g_width;
+		g_scale_h = g_height;
+	}
+	if (!g_scale_fbo) {
+		p_gen_fbo(1, &g_scale_fbo);
+		p_bind_fbo(GL_FRAMEBUFFER, g_scale_fbo);
+		p_fbo_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_scale_tex, 0);
+		if (p_check_fbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+			p_bind_fbo(GL_FRAMEBUFFER, 0);
+			ahb_log("[ahb] 缩放 FBO 不完整");
+			return 0;
+		}
+	}
+	p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, 0);
+	p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_scale_fbo);
+	p_blit(0, 0, src_w, src_h, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 
 	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
 	p_viewport(0, 0, (gl_sizei_t)g_width, (gl_sizei_t)g_height);
 	p_use_program(g_quad_prog);
 	p_active_texture(GL_TEXTURE0);
-	p_bind_tex(GL_TEXTURE_2D, g_copy_tex);
+	p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
 	p_uniform1i(g_loc_tex, 0);
 	p_bind_buffer(GL_ARRAY_BUFFER, g_quad_vbo);
 	p_vertex_attrib_ptr((gl_uint_t)g_loc_pos, 2, GL_FLOAT, 0, 16, (const void *)0);
@@ -471,6 +510,19 @@ static int load_syms(void)
 	p_get_vertex_attrib_ptr = (p_gl_get_attrib_ptrv_t)dlsym(gles, "glGetVertexAttribPointerv");
 	p_disable_vertex_attrib = (p_gl_disable_attrib_t)dlsym(gles, "glDisableVertexAttribArray");
 	p_get_error = (p_gl_get_error_t)dlsym(gles, "glGetError");
+	p_gl_flush = (p_gl_flush_t)dlsym(gles, "glFlush");
+	if (get_proc) {
+		p_egl_create_sync = (p_egl_create_sync_t)get_proc("eglCreateSyncKHR");
+		p_egl_dup_fence = (p_egl_dup_fence_t)get_proc("eglDupNativeFenceFDANDROID");
+		p_egl_destroy_sync = (p_egl_destroy_sync_t)get_proc("eglDestroySyncKHR");
+	}
+	if (!p_egl_create_sync)
+		p_egl_create_sync = (p_egl_create_sync_t)dlsym(egl, "eglCreateSyncKHR");
+	if (!p_egl_dup_fence)
+		p_egl_dup_fence = (p_egl_dup_fence_t)dlsym(egl, "eglDupNativeFenceFDANDROID");
+	if (!p_egl_destroy_sync)
+		p_egl_destroy_sync = (p_egl_destroy_sync_t)dlsym(egl, "eglDestroySyncKHR");
+	p_egl_get_display = (p_egl_get_display_fn_t)dlsym(egl, "eglGetCurrentDisplay");
 	if (!p_create_shader || !p_create_program || !p_compile_shader || !p_attach_shader || !p_shader_source || !p_get_shader_iv || !p_link_program ||
 	    !p_get_program_iv || !p_use_program || !p_get_attrib_loc || !p_get_uniform_loc ||
 	    !p_uniform1i || !p_vertex_attrib_ptr || !p_enable_vertex_attrib || !p_gen_buffer ||
@@ -505,7 +557,7 @@ static int map_ipc(void)
 	if (p == MAP_FAILED)
 		return 0;
 	g_ipc = (struct fcl_ahb_ipc *)p;
-	if (g_ipc->magic != FCL_AHB_MAGIC)
+	if (g_ipc->magic != FCL_AHB_MAGIC || g_ipc->version != FCL_AHB_VERSION)
 		return 0;
 	return 1;
 }
@@ -542,6 +594,51 @@ static int create_slot(int slot)
 	return status == GL_FRAMEBUFFER_COMPLETE;
 }
 
+static void futex_wake_seq(void)
+{
+	if (!g_ipc)
+		return;
+	syscall(SYS_futex, (uint32_t *)&g_ipc->seq, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+}
+
+/* 在 GL 线程里建一个 EGL native fence：GPU 把这一帧写进共享缓冲后 fence 才 signal，
+ * fd 放进 IPC 让 ART 线程随帧送到 OBS，OBS 采样前先等它。 */
+static void publish_fence(int slot)
+{
+	int fd = -1;
+	if (p_gl_flush && p_egl_create_sync && p_egl_dup_fence && p_egl_destroy_sync && p_egl_get_display) {
+		const egl_display_t dpy = p_egl_get_display();
+		if (dpy) {
+			p_gl_flush();
+			egl_sync_t sync = p_egl_create_sync(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+			if (sync) {
+				fd = (int)p_egl_dup_fence(dpy, sync);
+				p_egl_destroy_sync(dpy, sync);
+				if (fd < 0)
+					fd = -1;
+			}
+		}
+	}
+	if (g_ipc && slot >= 0 && slot < AHB_SLOTS) {
+		const int old = __atomic_exchange_n(&g_ipc->fence_fd[slot], (int32_t)fd, __ATOMIC_ACQ_REL);
+		if (old >= 0)
+			close(old);
+	}
+}
+
+static void release_slots(void)
+{
+	for (int i = 0; i < AHB_SLOTS; i++) {
+		if (g_ahb[i]) {
+			AHardwareBuffer_release(g_ahb[i]);
+			g_ahb[i] = NULL;
+		}
+		g_tex[i] = 0;
+		g_fbo[i] = 0;
+	}
+	g_ready = 0;
+}
+
 int obs_ahb_ready(void)
 {
 	return g_ready;
@@ -549,17 +646,29 @@ int obs_ahb_ready(void)
 
 int obs_ahb_start(int width, int height)
 {
-	(void)width;
-	(void)height;
+	if (width <= 0 || height <= 0)
+		return 0;
+	if (!map_ipc())
+		return 0;
+	if (g_ipc->magic != FCL_AHB_MAGIC || g_ipc->version != FCL_AHB_VERSION)
+		return 0;
 
+	/* 把 OBS 要的采集尺寸（视口比例 × 最大宽度）告诉 ART 侧，让它按这个重新分配 AHB */
+	const uint32_t ww = (uint32_t)width;
+	const uint32_t wh = (uint32_t)height;
+	if (g_ipc->want_w != ww || g_ipc->want_h != wh) {
+		g_ipc->want_w = ww;
+		g_ipc->want_h = wh;
+		futex_wake_seq();
+	}
+	if (!g_ipc->ready || g_ipc->width == 0 || g_ipc->height == 0)
+		return 0;
+	if ((int)g_ipc->width != g_width || (int)g_ipc->height != g_height)
+		release_slots();
 	if (g_ready)
 		return 1;
-	if (!map_ipc() || !g_ipc->ready) {
-		static int logged;
-		if (!logged && g_ipc) {
-			ahb_log("[ahb] 等待 ART 侧注册共享缓冲");
-			logged = 1;
-		}
+	if ((int)g_ipc->width != width || (int)g_ipc->height != height) {
+		/* ART 还没按 want 尺寸重分配完 */
 		return 0;
 	}
 	if (!load_syms()) {
@@ -663,8 +772,8 @@ int obs_ahb_send_frame(int src_w, int src_h, unsigned long long timestamp_ns)
 	if (!g_ready || src_w <= 0 || src_h <= 0)
 		return 0;
 
-	const int slot = g_slot;
-	g_slot ^= 1;
+	const int slot = g_slot % AHB_SLOTS;
+	g_slot = (g_slot + 1) % AHB_SLOTS;
 
 	if (!draw_into_slot(slot, src_w, src_h)) {
 		/* 着色器不可用：退回 blit（大概率仍是黑，但不至于崩） */
@@ -674,7 +783,9 @@ int obs_ahb_send_frame(int src_w, int src_h, unsigned long long timestamp_ns)
 		p_bind_fbo(GL_FRAMEBUFFER, 0);
 	}
 
+	publish_fence(slot);
 	g_ipc->slot = (uint32_t)slot;
 	__atomic_add_fetch(&g_ipc->seq, 1, __ATOMIC_RELEASE);
+	futex_wake_seq();
 	return 1;
 }

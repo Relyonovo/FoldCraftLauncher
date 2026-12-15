@@ -191,7 +191,10 @@ static gl_uint_t g_blit_tex;
 static gl_uint_t g_blit_fbo;
 static int g_blit_w;
 static int g_blit_h;
-static int g_blit_enabled = 1;
+/* 2026-12-15 实测：glBlitFramebuffer 从默认帧缓冲读源在这套 FCL/GL4ES/Mali 上下文里
+ * 静默无效（samples=0、dst 两种方向都试过、glGetError=0，同一帧 glCopyTexSubImage2D 却有画面）。
+ * 保留代码但默认关闭，走 copy→quad 路径。 */
+static int g_blit_enabled = 0;
 /* 0 = 目标矩形 (0,0,w,h)；1 = 翻转的 (0,h,w,0)（CPU GPU-缩放路径用的写法） */
 static int g_blit_dst_flip;
 static gl_int_t g_loc_pos = -1;

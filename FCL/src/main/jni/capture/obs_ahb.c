@@ -68,7 +68,16 @@ typedef egl_image_t (*p_egl_create_image_t)(egl_display_t, void *, egl_int_t, vo
 typedef void *(*p_egl_native_buffer_t)(AHardwareBuffer *);
 typedef void (*p_gl_read_t)(gl_int_t, gl_int_t, gl_sizei_t, gl_sizei_t, gl_enum_t, gl_enum_t, void *);
 static p_gl_read_t p_read;
-static int g_pixel_checked;
+
+/* 状态保存/恢复与探针所需 */
+typedef void (*p_gl_get_attrib_iv_t)(gl_uint_t, gl_enum_t, gl_int_t *);
+typedef void (*p_gl_get_attrib_ptrv_t)(gl_uint_t, gl_enum_t, void **);
+typedef void (*p_gl_disable_attrib_t)(gl_uint_t);
+typedef gl_enum_t (*p_gl_get_error_t)(void);
+static p_gl_get_attrib_iv_t p_get_vertex_attrib_iv;
+static p_gl_get_attrib_ptrv_t p_get_vertex_attrib_ptr;
+static p_gl_disable_attrib_t p_disable_vertex_attrib;
+static p_gl_get_error_t p_get_error;
 
 /* 着色器绘制所需（把窗口画面拷进纹理后画进共享缓冲） */
 typedef unsigned int gl_uint_t2;
@@ -140,6 +149,14 @@ static p_gl_copy_tex_sub_t p_copy_tex_sub;
 #define GL_VIEWPORT 0x0BA2
 #define GL_FRAMEBUFFER 0x8D40
 #define GL_FRAMEBUFFER_BINDING 0x8CA6
+#define GL_ACTIVE_TEXTURE 0x84E0
+#define GL_VERTEX_ATTRIB_ARRAY_ENABLED 0x8622
+#define GL_VERTEX_ATTRIB_ARRAY_SIZE 0x8623
+#define GL_VERTEX_ATTRIB_ARRAY_STRIDE 0x8624
+#define GL_VERTEX_ATTRIB_ARRAY_TYPE 0x8625
+#define GL_VERTEX_ATTRIB_ARRAY_NORMALIZED 0x886A
+#define GL_VERTEX_ATTRIB_ARRAY_POINTER 0x8645
+#define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
 
 static gl_uint_t g_quad_prog;
 static gl_uint_t g_quad_vbo;
@@ -183,28 +200,117 @@ static gl_uint_t g_tex[AHB_SLOTS];
 static gl_uint_t g_fbo[AHB_SLOTS];
 static AHardwareBuffer *g_ahb[AHB_SLOTS];
 
+static int g_copy_w;
+static int g_copy_h;
+static gl_uint_t g_probe_tex;
+static gl_uint_t g_probe_fbo;
+static int g_probe_next;
+static unsigned long long g_frames_sent;
+
+struct vao_attrib_state {
+	gl_uint_t loc;
+	gl_int_t enabled;
+	gl_int_t size;
+	gl_int_t type;
+	gl_int_t normalized;
+	gl_int_t stride;
+	gl_int_t buffer;
+	void *ptr;
+};
+
+static void save_attrib(struct vao_attrib_state *st, gl_uint_t loc)
+{
+	memset(st, 0, sizeof(*st));
+	st->loc = loc;
+	p_get_vertex_attrib_iv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &st->enabled);
+	p_get_vertex_attrib_iv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &st->size);
+	p_get_vertex_attrib_iv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &st->type);
+	p_get_vertex_attrib_iv(loc, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &st->normalized);
+	p_get_vertex_attrib_iv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &st->stride);
+	p_get_vertex_attrib_iv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &st->buffer);
+	p_get_vertex_attrib_ptr(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &st->ptr);
+}
+
+static void restore_attrib(const struct vao_attrib_state *st)
+{
+	p_bind_buffer(GL_ARRAY_BUFFER, (gl_uint_t)st->buffer);
+	p_vertex_attrib_ptr(st->loc, st->size, (gl_enum_t)st->type, (unsigned char)st->normalized,
+			    st->stride, st->ptr);
+	if (st->enabled)
+		p_enable_vertex_attrib(st->loc);
+	else if (p_disable_vertex_attrib)
+		p_disable_vertex_attrib(st->loc);
+}
+
+static void ahb_log(const char *fmt, ...);
+
+/* 从共享缓冲的中央取 1 像素：先在 GPU 内拷到普通纹理，再从普通 FBO 读回。
+ * 不能直接对 AHardwareBuffer 的 FBO 调 glReadPixels —— 缓冲没有 CPU 读用途时会失败或读到 0。 */
+static void probe_slot(int slot, unsigned long long frame)
+{
+	if (p_get_error) {
+		for (int i = 0; i < 8; i++) {
+			if (p_get_error() == 0)
+				break;
+		}
+	}
+	if (!p_read || !p_gen_tex || !p_tex_image || !p_gen_fbo || !p_fbo_tex || !p_check_fbo ||
+	    !p_bind_tex || !p_bind_fbo || !p_copy_tex_sub)
+		return;
+
+	if (!g_probe_tex) {
+		p_gen_tex(1, &g_probe_tex);
+		p_bind_tex(GL_TEXTURE_2D, g_probe_tex);
+		p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		p_gen_fbo(1, &g_probe_fbo);
+		p_bind_fbo(GL_FRAMEBUFFER, g_probe_fbo);
+		p_fbo_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_probe_tex, 0);
+		if (p_check_fbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+			ahb_log("[ahb] 探针 FBO 不完整");
+			return;
+		}
+	}
+
+	p_bind_tex(GL_TEXTURE_2D, g_probe_tex);
+	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
+	p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, g_width / 2, g_height / 2, 1, 1);
+	p_bind_fbo(GL_FRAMEBUFFER, g_probe_fbo);
+	unsigned char px[4] = {0, 0, 0, 0};
+	p_read(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	const gl_enum_t err = p_get_error ? p_get_error() : 0;
+	ahb_log("[ahb] 第 %llu 帧中心像素 RGBA=%u,%u,%u,%u（glGetError=0x%x）", frame, px[0], px[1],
+		px[2], px[3], err);
+	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
+}
+
 static int setup_quad(void);
 
 static int draw_into_slot(int slot, int src_w, int src_h)
 {
 	if (!setup_quad() || !p_copy_tex_sub || !p_use_program || !p_bind_buffer ||
 	    !p_vertex_attrib_ptr || !p_enable_vertex_attrib || !p_draw_arrays || !p_viewport ||
-	    !p_get_int || !p_enable || !p_is_enabled)
+	    !p_get_int || !p_enable || !p_is_enabled || !p_gen_tex || !p_bind_tex ||
+	    !p_tex_image || !p_tex_param || !p_active_texture || !p_uniform1i || !p_bind_fbo ||
+	    !p_get_vertex_attrib_iv || !p_get_vertex_attrib_ptr || !p_disable_vertex_attrib)
 		return 0;
 
-	if (!g_copy_tex)
-		p_gen_tex(1, &g_copy_tex);
-	p_bind_tex(GL_TEXTURE_2D, g_copy_tex);
-	p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)src_w, (gl_sizei_t)src_h, 0, GL_RGBA,
-		    GL_UNSIGNED_BYTE, NULL);
-	p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (gl_sizei_t)src_w, (gl_sizei_t)src_h);
-
+	/* 先把会被改动的 GL 状态全存下来：游戏（GL4ES）自己也缓存这些状态，
+	 * 漏恢复任何一项都会在下一帧冒出花屏/闪烁。 */
 	gl_int_t prev_prog = 0, prev_fbo = 0, prev_vp[4] = {0, 0, 0, 0};
+	gl_int_t prev_active_tex = 0, prev_tex2d = 0, prev_array_buf = 0;
 	p_get_int(GL_CURRENT_PROGRAM, &prev_prog);
 	p_get_int(GL_FRAMEBUFFER_BINDING, &prev_fbo);
 	p_get_int(GL_VIEWPORT, prev_vp);
+	p_get_int(GL_ACTIVE_TEXTURE, &prev_active_tex);
+	p_active_texture(GL_TEXTURE0);
+	p_get_int(GL_TEXTURE_BINDING_2D, &prev_tex2d);
+	p_get_int(GL_ARRAY_BUFFER_BINDING, &prev_array_buf);
+
+	struct vao_attrib_state attrib[2];
+	save_attrib(&attrib[0], (gl_uint_t)g_loc_pos);
+	save_attrib(&attrib[1], (gl_uint_t)g_loc_uv);
 
 	const unsigned char had_depth = p_is_enabled(GL_DEPTH_TEST);
 	const unsigned char had_blend = p_is_enabled(GL_BLEND);
@@ -215,6 +321,20 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 		p_disable(GL_BLEND);
 		p_disable(GL_CULL_FACE);
 	}
+
+	if (!g_copy_tex)
+		p_gen_tex(1, &g_copy_tex);
+	p_bind_tex(GL_TEXTURE_2D, g_copy_tex);
+	if (g_copy_w != src_w || g_copy_h != src_h) {
+		/* 只在尺寸变化时重新分配存储，而不是每帧 glTexImage2D 重新分配。 */
+		p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)src_w, (gl_sizei_t)src_h, 0,
+			    GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		g_copy_w = src_w;
+		g_copy_h = src_h;
+	}
+	p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (gl_sizei_t)src_w, (gl_sizei_t)src_h);
 
 	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
 	p_viewport(0, 0, (gl_sizei_t)g_width, (gl_sizei_t)g_height);
@@ -228,6 +348,15 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 	p_enable_vertex_attrib((gl_uint_t)g_loc_pos);
 	p_enable_vertex_attrib((gl_uint_t)g_loc_uv);
 	p_draw_arrays(GL_TRIANGLE_STRIP, 0, 4);
+
+	g_frames_sent++;
+	static const unsigned long long probe_at[] = {120, 600, 1200, 2400};
+	if (g_probe_next < (int)(sizeof(probe_at) / sizeof(probe_at[0])) &&
+	    g_frames_sent >= probe_at[g_probe_next]) {
+		probe_slot(slot, g_frames_sent);
+		g_probe_next++;
+	}
+
 	if (p_enable) {
 		if (had_depth)
 			p_enable(GL_DEPTH_TEST);
@@ -237,10 +366,14 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 			p_enable(GL_CULL_FACE);
 	}
 
-	p_bind_buffer(GL_ARRAY_BUFFER, 0);
+	restore_attrib(&attrib[0]);
+	restore_attrib(&attrib[1]);
+	p_bind_buffer(GL_ARRAY_BUFFER, (gl_uint_t)prev_array_buf);
 	p_use_program((gl_uint_t)prev_prog);
 	p_bind_fbo(GL_FRAMEBUFFER, (gl_uint_t)prev_fbo);
 	p_viewport(prev_vp[0], prev_vp[1], (gl_sizei_t)prev_vp[2], (gl_sizei_t)prev_vp[3]);
+	p_bind_tex(GL_TEXTURE_2D, (gl_uint_t)prev_tex2d);
+	p_active_texture((gl_uint_t)prev_active_tex);
 	return 1;
 }
 
@@ -334,11 +467,16 @@ static int load_syms(void)
 	p_is_enabled = (p_gl_is_enabled_t)dlsym(gles, "glIsEnabled");
 	p_disable = (p_gl_disable_t)dlsym(gles, "glDisable");
 	p_copy_tex_sub = (p_gl_copy_tex_sub_t)dlsym(gles, "glCopyTexSubImage2D");
+	p_get_vertex_attrib_iv = (p_gl_get_attrib_iv_t)dlsym(gles, "glGetVertexAttribiv");
+	p_get_vertex_attrib_ptr = (p_gl_get_attrib_ptrv_t)dlsym(gles, "glGetVertexAttribPointerv");
+	p_disable_vertex_attrib = (p_gl_disable_attrib_t)dlsym(gles, "glDisableVertexAttribArray");
+	p_get_error = (p_gl_get_error_t)dlsym(gles, "glGetError");
 	if (!p_create_shader || !p_create_program || !p_compile_shader || !p_attach_shader || !p_shader_source || !p_get_shader_iv || !p_link_program ||
 	    !p_get_program_iv || !p_use_program || !p_get_attrib_loc || !p_get_uniform_loc ||
 	    !p_uniform1i || !p_vertex_attrib_ptr || !p_enable_vertex_attrib || !p_gen_buffer ||
 	    !p_bind_buffer || !p_buffer_data || !p_draw_arrays || !p_viewport || !p_active_texture ||
-	    !p_enable || !p_copy_tex_sub)
+	    !p_enable || !p_copy_tex_sub || !p_get_vertex_attrib_iv || !p_get_vertex_attrib_ptr ||
+	    !p_disable_vertex_attrib)
 		return 0;
 	return 1;
 }
@@ -493,6 +631,10 @@ static int setup_quad(void)
 		return 0;
 	}
 
+	/* 首次建 VBO 时会把游戏的 ARRAY_BUFFER 绑定改掉，存好再还原。 */
+	gl_int_t prev_buf = 0;
+	if (p_get_int)
+		p_get_int(GL_ARRAY_BUFFER_BINDING, &prev_buf);
 	p_gen_buffer(1, &g_quad_vbo);
 	p_bind_buffer(GL_ARRAY_BUFFER, g_quad_vbo);
 	/* 三角形条：左下、右下、左上、右上（pos x,y + uv u,v）。
@@ -504,7 +646,7 @@ static int setup_quad(void)
 		1.0f,  1.0f,  1.0f, 0.0f,
 	};
 	p_buffer_data(GL_ARRAY_BUFFER, (long)sizeof(verts), verts, GL_STATIC_DRAW);
-	p_bind_buffer(GL_ARRAY_BUFFER, 0);
+	p_bind_buffer(GL_ARRAY_BUFFER, (gl_uint_t)prev_buf);
 	g_loc_pos = p_get_attrib_loc ? p_get_attrib_loc(g_quad_prog, "aPos") : -1;
 	g_loc_uv = p_get_attrib_loc ? p_get_attrib_loc(g_quad_prog, "aUv") : -1;
 	g_loc_tex = p_get_uniform_loc ? p_get_uniform_loc(g_quad_prog, "uTex") : -1;
@@ -530,16 +672,6 @@ int obs_ahb_send_frame(int src_w, int src_h, unsigned long long timestamp_ns)
 		p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_fbo[slot]);
 		p_blit(0, 0, src_w, src_h, 0, g_height, g_width, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 		p_bind_fbo(GL_FRAMEBUFFER, 0);
-	}
-
-	if (!g_pixel_checked && p_read) {
-		g_pixel_checked = 1;
-		p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, g_fbo[slot]);
-		unsigned char px[4] = {0, 0, 0, 0};
-		p_read(g_width / 2, g_height / 2, 1, 1, 0x1908 /* GL_RGBA */, 0x1401 /* UNSIGNED_BYTE */,
-		       px);
-		p_bind_fbo(GL_FRAMEBUFFER, 0);
-		ahb_log("[ahb] blit 后中心像素 RGBA=%u,%u,%u,%u", px[0], px[1], px[2], px[3]);
 	}
 
 	g_ipc->slot = (uint32_t)slot;

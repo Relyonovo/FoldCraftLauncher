@@ -4,10 +4,12 @@ import android.content.Context;
 import android.hardware.HardwareBuffer;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
 /**
- * 零拷贝帧的发送端：把 AHardwareBuffer 通过 Binder（ContentProvider.call）交给 OBS。
+ * 零拷贝帧的发送端：把 AHardwareBuffer（以及可选的 GPU fence）通过 Binder（ContentProvider.call）
+ * 交给 OBS。
  *
  * 不走 unix socket —— Android 的 SELinux 会拒绝跨应用连抽象 unix socket（EACCES）。
  */
@@ -27,7 +29,8 @@ public final class FclObsBridge {
 
     private FclObsBridge() {}
 
-    public static void sendFrame(HardwareBuffer buffer, int width, int height) {
+    public static void sendFrame(HardwareBuffer buffer, int width, int height,
+            ParcelFileDescriptor fence) {
         if (buffer == null || width <= 0 || height <= 0)
             return;
         try {
@@ -36,6 +39,8 @@ public final class FclObsBridge {
             extras.putParcelable("buffer", buffer);
             extras.putInt("width", width);
             extras.putInt("height", height);
+            if (fence != null)
+                extras.putParcelable("fence", fence);
             ctx.getContentResolver().call(URI, "frame", null, extras);
             if (!"1".equals(sentOnce)) {
                 sentOnce = "1";

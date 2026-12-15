@@ -162,8 +162,6 @@ static p_gl_copy_tex_sub_t p_copy_tex_sub;
 #define GL_BLEND 0x0BE2
 #define GL_CULL_FACE 0x0B44
 #define GL_SCISSOR_TEST 0x0C11
-#define GL_SAMPLES 0x80A9
-#define GL_READ_BUFFER 0x0C02
 #define GL_TEXTURE0 0x84C0
 #define GL_CURRENT_PROGRAM 0x8B8D
 #define GL_ARRAY_BUFFER_BINDING 0x8894
@@ -186,17 +184,6 @@ static gl_uint_t g_quad_vbo;
 static gl_uint_t g_scale_tex;
 static int g_scale_w;
 static int g_scale_h;
-/* blit 缩放路径（item3）：当前 READ 帧缓冲 → g_width×g_height 普通纹理 → quad 1:1 画进 AHB */
-static gl_uint_t g_blit_tex;
-static gl_uint_t g_blit_fbo;
-static int g_blit_w;
-static int g_blit_h;
-/* 2026-12-15 实测：glBlitFramebuffer 从默认帧缓冲读源在这套 FCL/GL4ES/Mali 上下文里
- * 静默无效（samples=0、dst 两种方向都试过、glGetError=0，同一帧 glCopyTexSubImage2D 却有画面）。
- * 保留代码但默认关闭，走 copy→quad 路径。 */
-static int g_blit_enabled = 0;
-/* 0 = 目标矩形 (0,0,w,h)；1 = 翻转的 (0,h,w,0)（CPU GPU-缩放路径用的写法） */
-static int g_blit_dst_flip;
 static gl_int_t g_loc_pos = -1;
 static gl_int_t g_loc_uv = -1;
 static gl_int_t g_loc_tex = -1;
@@ -240,11 +227,6 @@ static gl_uint_t g_tex[AHB_SLOTS];
 static gl_uint_t g_fbo[AHB_SLOTS];
 static AHardwareBuffer *g_ahb[AHB_SLOTS];
 
-static gl_uint_t g_probe_tex;
-static gl_uint_t g_probe_fbo;
-static int g_probe_next;
-static unsigned long long g_frames_sent;
-
 struct vao_attrib_state {
 	gl_uint_t loc;
 	gl_int_t enabled;
@@ -282,71 +264,6 @@ static void restore_attrib(const struct vao_attrib_state *st)
 
 static void ahb_log(const char *fmt, ...);
 
-/* 从共享缓冲的中央取 1 像素：先在 GPU 内拷到普通纹理，再从普通 FBO 读回。
- * 不能直接对 AHardwareBuffer 的 FBO 调 glReadPixels —— 缓冲没有 CPU 读用途时会失败或读到 0。 */
-static void probe_slot(int slot, unsigned long long frame)
-{
-	if (p_get_error) {
-		for (int i = 0; i < 8; i++) {
-			if (p_get_error() == 0)
-				break;
-		}
-	}
-	if (!p_read || !p_gen_tex || !p_tex_image || !p_gen_fbo || !p_fbo_tex || !p_check_fbo ||
-	    !p_bind_tex || !p_bind_fbo || !p_copy_tex_sub)
-		return;
-
-	if (!g_probe_tex) {
-		p_gen_tex(1, &g_probe_tex);
-		p_bind_tex(GL_TEXTURE_2D, g_probe_tex);
-		p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		p_gen_fbo(1, &g_probe_fbo);
-		p_bind_fbo(GL_FRAMEBUFFER, g_probe_fbo);
-		p_fbo_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_probe_tex, 0);
-		if (p_check_fbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-			ahb_log("[ahb] 探针 FBO 不完整");
-			return;
-		}
-	}
-
-	p_bind_tex(GL_TEXTURE_2D, g_probe_tex);
-	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
-	p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, g_width / 2, g_height / 2, 1, 1);
-	p_bind_fbo(GL_FRAMEBUFFER, g_probe_fbo);
-	unsigned char px[4] = {0, 0, 0, 0};
-	p_read(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-	const gl_enum_t err = p_get_error ? p_get_error() : 0;
-	ahb_log("[ahb] 第 %llu 帧中心像素 RGBA=%u,%u,%u,%u（glGetError=0x%x）", frame, px[0], px[1],
-		px[2], px[3], err);
-	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
-}
-
-/* 从任意 FBO 读中心 1 像素（先 GPU 拷到 1x1 普通纹理再 readPixels，避开直接读 AHB 的问题）。 */
-static int probe_read_pixel(int fbo, gl_int_t x, gl_int_t y, unsigned char px[4])
-{
-	if (!p_read || !p_gen_tex || !p_tex_image || !p_gen_fbo || !p_fbo_tex || !p_check_fbo ||
-	    !p_bind_tex || !p_bind_fbo || !p_copy_tex_sub)
-		return 0;
-	if (!g_probe_tex) {
-		p_gen_tex(1, &g_probe_tex);
-		p_bind_tex(GL_TEXTURE_2D, g_probe_tex);
-		p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		p_gen_fbo(1, &g_probe_fbo);
-		p_bind_fbo(GL_FRAMEBUFFER, g_probe_fbo);
-		p_fbo_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_probe_tex, 0);
-		if (p_check_fbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-			return 0;
-	}
-	p_bind_tex(GL_TEXTURE_2D, g_probe_tex);
-	p_bind_fbo(GL_FRAMEBUFFER, (gl_uint_t)fbo);
-	p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, x, y, 1, 1);
-	p_bind_fbo(GL_FRAMEBUFFER, g_probe_fbo);
-	p_read(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-	return 1;
-}
-
 static int setup_quad(void);
 
 static int draw_into_slot(int slot, int src_w, int src_h)
@@ -365,8 +282,7 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 	gl_int_t prev_active_tex = 0, prev_tex2d = 0, prev_array_buf = 0;
 	p_get_int(GL_CURRENT_PROGRAM, &prev_prog);
 	p_get_int(GL_FRAMEBUFFER_BINDING, &prev_fbo);
-	/* ES3 有独立的 READ 绑定：GL4ES swap 时 DRAW=0 但 READ 可能是它的屏幕 FBO，
-	 * 旧 copy 路径读的就是 READ，所以 blit 的源必须是这里的 READ 值，不是 DRAW。 */
+	/* ES3 的 READ 绑定可能和 DRAW 不同：收尾时按原样恢复。 */
 	gl_int_t prev_read_fbo = prev_fbo;
 	if (p_get_error) {
 		p_get_int(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
@@ -388,7 +304,7 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 	const unsigned char had_cull = p_is_enabled(GL_CULL_FACE);
 	const unsigned char had_scissor = p_is_enabled(GL_SCISSOR_TEST);
 	/* 画四边形期间关掉会干扰的状态；结束时按原样恢复。
-	 * scissor 也关掉：glBlitFramebuffer 会被 scissor 裁剪。 */
+	 * scissor 也关掉，防止游戏的裁剪框影响我们画四边形。 */
 	if (p_disable) {
 		p_disable(GL_DEPTH_TEST);
 		p_disable(GL_BLEND);
@@ -396,102 +312,29 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 		p_disable(GL_SCISSOR_TEST);
 	}
 
-	/* 优先 blit 缩放：当前 READ 帧缓冲直接缩放进 g_width×g_height 的普通纹理（省整屏 copy）。
-	 * FBO 不完整或第 600 帧采样全黑时自动回退到整屏 copy 路径（g_scale_tex）。 */
-	int used_blit = 0;
-	if (g_blit_enabled && p_blit) {
-		if (!g_blit_tex) {
-			p_gen_tex(1, &g_blit_tex);
-			p_bind_tex(GL_TEXTURE_2D, g_blit_tex);
-			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		}
-		p_bind_tex(GL_TEXTURE_2D, g_blit_tex);
-		if (g_blit_w != g_width || g_blit_h != g_height) {
-			p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)g_width, (gl_sizei_t)g_height, 0,
-				    GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-			g_blit_w = g_width;
-			g_blit_h = g_height;
-		}
-		if (!g_blit_fbo) {
-			p_gen_fbo(1, &g_blit_fbo);
-			p_bind_fbo(GL_FRAMEBUFFER, g_blit_fbo);
-			p_fbo_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_blit_tex, 0);
-			if (p_check_fbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-				ahb_log("[ahb] blit 缩放 FBO 不完整，本会话回退 copy 路径");
-				g_blit_enabled = 0;
-			}
-		}
-		if (g_blit_enabled) {
-			static int blit_info_logged;
-			if (!blit_info_logged && p_get_int) {
-				blit_info_logged = 1;
-				gl_int_t samples = -1, read_buf = -1;
-				p_get_int(GL_SAMPLES, &samples);
-				p_get_int(GL_READ_BUFFER, &read_buf);
-				ahb_log("[ahb] blit 环境：samples=%d read_buffer=0x%x（默认帧缓冲）",
-					(int)samples, (unsigned)read_buf);
-				if (p_get_error)
-					while (p_get_error() != 0) {
-					}
-			}
-			p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (gl_uint_t)prev_read_fbo);
-			p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_blit_fbo);
-			if (p_get_error) {
-				for (int i = 0; i < 8; i++)
-					if (p_get_error() == 0)
-						break;
-			}
-			if (g_blit_dst_flip)
-				p_blit(0, 0, src_w, src_h, 0, g_height, g_width, 0, GL_COLOR_BUFFER_BIT,
-				       GL_LINEAR);
-			else
-				p_blit(0, 0, src_w, src_h, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT,
-				       GL_LINEAR);
-			used_blit = 1;
-			if (p_get_error) {
-				const gl_enum_t bit_err = p_get_error();
-				static int blit_err_logged;
-				if (bit_err != 0 && blit_err_logged < 3) {
-					blit_err_logged++;
-					gl_int_t samples = -1;
-					if (p_get_int)
-						p_get_int(GL_SAMPLES, &samples);
-					while (p_get_error && p_get_error() != 0) {
-					}
-					ahb_log("[ahb] blit 报错 0x%x：src=%dx%d dst=%dx%d samples=%d read_fbo=%d",
-						(unsigned)bit_err, src_w, src_h, g_width, g_height,
-						(int)samples, (int)prev_read_fbo);
-				}
-			}
-		}
-	}
-
-	if (!used_blit) {
-		/* 已验证的 copy 路径：当前 READ 帧缓冲 → 整屏普通纹理，再由 quad 缩放进 AHB。 */
-		if (!g_scale_tex) {
-			p_gen_tex(1, &g_scale_tex);
-			p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
-			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		}
+	/* 已验证的 copy 路径：当前 READ 帧缓冲 → 整屏普通纹理，再由 quad 缩放进 AHB。
+	 * blit 缩放（glBlitFramebuffer 从默认帧缓冲读源）在这套 FCL/GL4ES/Mali 上下文里
+	 * 静默无效（samples=0、两种 dst 写法都全黑、glGetError=0），已放弃。 */
+	if (!g_scale_tex) {
+		p_gen_tex(1, &g_scale_tex);
 		p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
-		if (g_scale_w != src_w || g_scale_h != src_h) {
-			p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)src_w, (gl_sizei_t)src_h, 0,
-				    GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-			g_scale_w = src_w;
-			g_scale_h = src_h;
-		}
-		p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (gl_sizei_t)src_w, (gl_sizei_t)src_h);
+		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	}
+	p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
+	if (g_scale_w != src_w || g_scale_h != src_h) {
+		p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)src_w, (gl_sizei_t)src_h, 0, GL_RGBA,
+			    GL_UNSIGNED_BYTE, NULL);
+		g_scale_w = src_w;
+		g_scale_h = src_h;
+	}
+	p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (gl_sizei_t)src_w, (gl_sizei_t)src_h);
 
 	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
 	p_viewport(0, 0, (gl_sizei_t)g_width, (gl_sizei_t)g_height);
 	p_use_program(g_quad_prog);
 	p_active_texture(GL_TEXTURE0);
-	p_bind_tex(GL_TEXTURE_2D, used_blit ? g_blit_tex : g_scale_tex);
+	p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
 	p_uniform1i(g_loc_tex, 0);
 	p_bind_buffer(GL_ARRAY_BUFFER, g_quad_vbo);
 	p_vertex_attrib_ptr((gl_uint_t)g_loc_pos, 2, GL_FLOAT, 0, 16, (const void *)0);
@@ -499,52 +342,6 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 	p_enable_vertex_attrib((gl_uint_t)g_loc_pos);
 	p_enable_vertex_attrib((gl_uint_t)g_loc_uv);
 	p_draw_arrays(GL_TRIANGLE_STRIP, 0, 4);
-
-	g_frames_sent++;
-	if (used_blit && (g_frames_sent == 60 || g_frames_sent == 120 || g_frames_sent == 600 ||
-			  g_frames_sent == 1200 || g_frames_sent == 2400)) {
-		unsigned char spx[4] = {0, 0, 0, 0};
-		unsigned char bpx[4] = {0, 0, 0, 0};
-		probe_read_pixel(prev_read_fbo, src_w / 2, src_h / 2, spx);
-		probe_read_pixel((int)g_blit_fbo, g_blit_w / 2, g_blit_h / 2, bpx);
-		ahb_log("[ahb] blit 对比第 %llu 帧：源 RGBA=%u,%u,%u,%u / blit RGBA=%u,%u,%u,%u",
-			g_frames_sent, spx[0], spx[1], spx[2], spx[3], bpx[0], bpx[1], bpx[2], bpx[3]);
-		p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
-		/* 只有「源有画面、blit 全黑」才算 blit 失败（加载画面时两者都是黑的，不判） */
-		if ((spx[0] | spx[1] | spx[2]) != 0 && (bpx[0] | bpx[1] | bpx[2]) == 0) {
-			/* 先试另一种目标矩形写法（翻转 y），看是不是 dst 方向的问题 */
-			unsigned char apx[4] = {0, 0, 0, 0};
-			p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (gl_uint_t)prev_read_fbo);
-			p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_blit_fbo);
-			if (g_blit_dst_flip)
-				p_blit(0, 0, src_w, src_h, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT,
-				       GL_LINEAR);
-			else
-				p_blit(0, 0, src_w, src_h, 0, g_height, g_width, 0, GL_COLOR_BUFFER_BIT,
-				       GL_LINEAR);
-			p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
-			probe_read_pixel((int)g_blit_fbo, g_blit_w / 2, g_blit_h / 2, apx);
-			ahb_log("[ahb] 翻转 dst 重试 blit：RGBA=%u,%u,%u,%u（原写法 flip=%d）", apx[0],
-				apx[1], apx[2], apx[3], g_blit_dst_flip);
-			p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
-			if ((apx[0] | apx[1] | apx[2]) != 0) {
-				g_blit_dst_flip = !g_blit_dst_flip;
-				ahb_log("[ahb] 改用 flip=%d 的 dst 矩形继续 blit", g_blit_dst_flip);
-			} else {
-				static int blit_zero_count;
-				if (++blit_zero_count >= 2) {
-					g_blit_enabled = 0;
-					ahb_log("[ahb] 两种 dst 写法都全黑，本会话回退 copy 路径");
-				}
-			}
-		}
-	}
-	static const unsigned long long probe_at[] = {120, 600, 1200, 2400};
-	if (g_probe_next < (int)(sizeof(probe_at) / sizeof(probe_at[0])) &&
-	    g_frames_sent >= probe_at[g_probe_next]) {
-		probe_slot(slot, g_frames_sent);
-		g_probe_next++;
-	}
 
 	if (p_enable) {
 		if (had_depth)

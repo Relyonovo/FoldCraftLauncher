@@ -188,3 +188,25 @@ JNIEXPORT void JNICALL Java_com_tungsten_fcl_FclAhbHost_nativeCloseFd(JNIEnv *en
 	if (fd >= 0)
 		close((int)fd);
 }
+
+/* 新会话开始：清掉上次进程留下的 seq/指针/want，避免 FclAhbHost 开机就把旧缓冲当新帧发
+ * （那一帧没有 fence，OBS 日志里就是「无 fence」）。 */
+JNIEXPORT void JNICALL Java_com_tungsten_fcl_FclAhbHost_nativeResetSession(JNIEnv *env, jclass clazz)
+{
+	(void)env;
+	(void)clazz;
+	ensure_ipc();
+	if (!g_ipc)
+		return;
+	for (int i = 0; i < FCL_AHB_SLOTS; i++) {
+		if (g_registered[i]) {
+			AHardwareBuffer_release(g_registered[i]);
+			g_registered[i] = NULL;
+		}
+	}
+	memset(g_ipc, 0, sizeof(*g_ipc));
+	g_ipc->magic = FCL_AHB_MAGIC;
+	g_ipc->version = FCL_AHB_VERSION;
+	for (int i = 0; i < FCL_AHB_SLOTS; i++)
+		g_ipc->fence_fd[i] = -1;
+}

@@ -71,6 +71,7 @@ typedef unsigned char cap_gl_ubyte_t;
 #define GL_VIEWPORT 0x0BA2
 #define GL_PACK_ALIGNMENT 0x0D05
 #define GL_FRAMEBUFFER 0x8D40
+#define GL_FRAMEBUFFER_BINDING 0x8CA6
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 #define GL_READ_FRAMEBUFFER_EXT 0x8CA8
@@ -409,10 +410,14 @@ static int ensure_blit_target(int dw, int dh)
 /* GPU 缩放到目标纹理并回读（顺带垂直翻转）。成功返回 1。 */
 static int read_via_blit(int sw, int sh, int dw, int dh)
 {
+	cap_gl_int_t prev_fbo = 0;
+	if (p_get_int)
+		p_get_int(GL_FRAMEBUFFER_BINDING, &prev_fbo);
 	if (!ensure_blit_target(dw, dh))
 		return 0;
 
-	p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, 0);
+	/* 同零拷贝路径：源取当前绑定的帧缓冲，而不是硬编码 0。 */
+	p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (cap_gl_uint_t)prev_fbo);
 	p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_blit_fbo);
 	p_blit(0, 0, sw, sh, 0, dh, dw, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 
@@ -420,7 +425,7 @@ static int read_via_blit(int sw, int sh, int dw, int dh)
 	p_pixel_store(GL_PACK_ALIGNMENT, 1);
 	p_read_pixels(0, 0, (cap_gl_sizei_t)dw, (cap_gl_sizei_t)dh, GL_RGBA, GL_UNSIGNED_BYTE, g_read_buf);
 
-	p_bind_fbo(GL_FRAMEBUFFER, 0);
+	p_bind_fbo(GL_FRAMEBUFFER, (cap_gl_uint_t)prev_fbo);
 	return 1;
 }
 

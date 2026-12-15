@@ -163,6 +163,7 @@ static p_gl_copy_tex_sub_t p_copy_tex_sub;
 #define GL_CULL_FACE 0x0B44
 #define GL_SCISSOR_TEST 0x0C11
 #define GL_SAMPLES 0x80A9
+#define GL_READ_BUFFER 0x0C02
 #define GL_TEXTURE0 0x84C0
 #define GL_CURRENT_PROGRAM 0x8B8D
 #define GL_ARRAY_BUFFER_BINDING 0x8894
@@ -191,6 +192,8 @@ static gl_uint_t g_blit_fbo;
 static int g_blit_w;
 static int g_blit_h;
 static int g_blit_enabled = 1;
+/* 0 = 目标矩形 (0,0,w,h)；1 = 翻转的 (0,h,w,0)（CPU GPU-缩放路径用的写法） */
+static int g_blit_dst_flip;
 static gl_int_t g_loc_pos = -1;
 static gl_int_t g_loc_uv = -1;
 static gl_int_t g_loc_tex = -1;
@@ -419,6 +422,18 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 			}
 		}
 		if (g_blit_enabled) {
+			static int blit_info_logged;
+			if (!blit_info_logged && p_get_int) {
+				blit_info_logged = 1;
+				gl_int_t samples = -1, read_buf = -1;
+				p_get_int(GL_SAMPLES, &samples);
+				p_get_int(GL_READ_BUFFER, &read_buf);
+				ahb_log("[ahb] blit 环境：samples=%d read_buffer=0x%x（默认帧缓冲）",
+					(int)samples, (unsigned)read_buf);
+				if (p_get_error)
+					while (p_get_error() != 0) {
+					}
+			}
 			p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (gl_uint_t)prev_read_fbo);
 			p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_blit_fbo);
 			if (p_get_error) {
@@ -426,8 +441,12 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 					if (p_get_error() == 0)
 						break;
 			}
-			p_blit(0, 0, src_w, src_h, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT,
-			       GL_LINEAR);
+			if (g_blit_dst_flip)
+				p_blit(0, 0, src_w, src_h, 0, g_height, g_width, 0, GL_COLOR_BUFFER_BIT,
+				       GL_LINEAR);
+			else
+				p_blit(0, 0, src_w, src_h, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT,
+				       GL_LINEAR);
 			used_blit = 1;
 			if (p_get_error) {
 				const gl_enum_t bit_err = p_get_error();
@@ -490,10 +509,30 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 		p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
 		/* 只有「源有画面、blit 全黑」才算 blit 失败（加载画面时两者都是黑的，不判） */
 		if ((spx[0] | spx[1] | spx[2]) != 0 && (bpx[0] | bpx[1] | bpx[2]) == 0) {
-			static int blit_zero_count;
-			if (++blit_zero_count >= 2) {
-				g_blit_enabled = 0;
-				ahb_log("[ahb] 源有画面但 blit 结果全黑，本会话回退 copy 路径");
+			/* 先试另一种目标矩形写法（翻转 y），看是不是 dst 方向的问题 */
+			unsigned char apx[4] = {0, 0, 0, 0};
+			p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (gl_uint_t)prev_read_fbo);
+			p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_blit_fbo);
+			if (g_blit_dst_flip)
+				p_blit(0, 0, src_w, src_h, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT,
+				       GL_LINEAR);
+			else
+				p_blit(0, 0, src_w, src_h, 0, g_height, g_width, 0, GL_COLOR_BUFFER_BIT,
+				       GL_LINEAR);
+			p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
+			probe_read_pixel((int)g_blit_fbo, g_blit_w / 2, g_blit_h / 2, apx);
+			ahb_log("[ahb] 翻转 dst 重试 blit：RGBA=%u,%u,%u,%u（原写法 flip=%d）", apx[0],
+				apx[1], apx[2], apx[3], g_blit_dst_flip);
+			p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
+			if ((apx[0] | apx[1] | apx[2]) != 0) {
+				g_blit_dst_flip = !g_blit_dst_flip;
+				ahb_log("[ahb] 改用 flip=%d 的 dst 矩形继续 blit", g_blit_dst_flip);
+			} else {
+				static int blit_zero_count;
+				if (++blit_zero_count >= 2) {
+					g_blit_enabled = 0;
+					ahb_log("[ahb] 两种 dst 写法都全黑，本会话回退 copy 路径");
+				}
 			}
 		}
 	}

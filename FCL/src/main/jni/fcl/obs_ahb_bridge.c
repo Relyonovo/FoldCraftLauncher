@@ -180,3 +180,11 @@ JNIEXPORT jint JNICALL Java_com_tungsten_fcl_FclAhbHost_nativeTakeFence(JNIEnv *
 		return -1;
 	return (jint)__atomic_exchange_n(&g_ipc->fence_fd[slot], (int32_t)-1, __ATOMIC_ACQ_REL);
 }
+
+JNIEXPORT void JNICALL Java_com_tungsten_fcl_FclAhbHost_nativeCloseFd(JNIEnv *env, jclass clazz, jint fd)
+{
+	(void)env;
+	(void)clazz;
+	if (fd >= 0)
+		close((int)fd);
+}

@@ -161,6 +161,7 @@ static p_gl_copy_tex_sub_t p_copy_tex_sub;
 #define GL_DEPTH_TEST 0x0B71
 #define GL_BLEND 0x0BE2
 #define GL_CULL_FACE 0x0B44
+#define GL_SCISSOR_TEST 0x0C11
 #define GL_TEXTURE0 0x84C0
 #define GL_CURRENT_PROGRAM 0x8B8D
 #define GL_ARRAY_BUFFER_BINDING 0x8894
@@ -183,6 +184,12 @@ static gl_uint_t g_quad_vbo;
 static gl_uint_t g_scale_tex;
 static int g_scale_w;
 static int g_scale_h;
+/* blit 缩放路径（item3）：当前 READ 帧缓冲 → g_width×g_height 普通纹理 → quad 1:1 画进 AHB */
+static gl_uint_t g_blit_tex;
+static gl_uint_t g_blit_fbo;
+static int g_blit_w;
+static int g_blit_h;
+static int g_blit_enabled = 1;
 static gl_int_t g_loc_pos = -1;
 static gl_int_t g_loc_uv = -1;
 static gl_int_t g_loc_tex = -1;
@@ -348,35 +355,76 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 	const unsigned char had_depth = p_is_enabled(GL_DEPTH_TEST);
 	const unsigned char had_blend = p_is_enabled(GL_BLEND);
 	const unsigned char had_cull = p_is_enabled(GL_CULL_FACE);
-	/* 画四边形期间关掉会干扰的状态；结束时按原样恢复 */
+	const unsigned char had_scissor = p_is_enabled(GL_SCISSOR_TEST);
+	/* 画四边形期间关掉会干扰的状态；结束时按原样恢复。
+	 * scissor 也关掉：glBlitFramebuffer 会被 scissor 裁剪。 */
 	if (p_disable) {
 		p_disable(GL_DEPTH_TEST);
 		p_disable(GL_BLEND);
 		p_disable(GL_CULL_FACE);
+		p_disable(GL_SCISSOR_TEST);
 	}
 
-	/* 回退到已验证的 copy 路径：当前 READ 帧缓冲 → 普通纹理（整屏），再由 quad 缩放进 AHB。
-	 * blit 缩放（源 draw/read 都试过，GL 无报错但读回全黑）在 FCL 的 GL4ES 上下文里没跑通。 */
-	if (!g_scale_tex) {
-		p_gen_tex(1, &g_scale_tex);
+	/* 优先 blit 缩放：当前 READ 帧缓冲直接缩放进 g_width×g_height 的普通纹理（省整屏 copy）。
+	 * FBO 不完整或第 600 帧采样全黑时自动回退到整屏 copy 路径（g_scale_tex）。 */
+	int used_blit = 0;
+	if (g_blit_enabled && p_blit) {
+		if (!g_blit_tex) {
+			p_gen_tex(1, &g_blit_tex);
+			p_bind_tex(GL_TEXTURE_2D, g_blit_tex);
+			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		}
+		p_bind_tex(GL_TEXTURE_2D, g_blit_tex);
+		if (g_blit_w != g_width || g_blit_h != g_height) {
+			p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)g_width, (gl_sizei_t)g_height, 0,
+				    GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			g_blit_w = g_width;
+			g_blit_h = g_height;
+		}
+		if (!g_blit_fbo) {
+			p_gen_fbo(1, &g_blit_fbo);
+			p_bind_fbo(GL_FRAMEBUFFER, g_blit_fbo);
+			p_fbo_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_blit_tex, 0);
+			if (p_check_fbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+				ahb_log("[ahb] blit 缩放 FBO 不完整，本会话回退 copy 路径");
+				g_blit_enabled = 0;
+			}
+		}
+		if (g_blit_enabled) {
+			p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (gl_uint_t)prev_read_fbo);
+			p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_blit_fbo);
+			p_blit(0, 0, src_w, src_h, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT,
+			       GL_LINEAR);
+			used_blit = 1;
+		}
+	}
+
+	if (!used_blit) {
+		/* 已验证的 copy 路径：当前 READ 帧缓冲 → 整屏普通纹理，再由 quad 缩放进 AHB。 */
+		if (!g_scale_tex) {
+			p_gen_tex(1, &g_scale_tex);
+			p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
+			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		}
 		p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
-		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		p_tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		if (g_scale_w != src_w || g_scale_h != src_h) {
+			p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)src_w, (gl_sizei_t)src_h, 0,
+				    GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			g_scale_w = src_w;
+			g_scale_h = src_h;
+		}
+		p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (gl_sizei_t)src_w, (gl_sizei_t)src_h);
 	}
-	p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
-	if (g_scale_w != src_w || g_scale_h != src_h) {
-		p_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, (gl_sizei_t)src_w, (gl_sizei_t)src_h, 0,
-			    GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		g_scale_w = src_w;
-		g_scale_h = src_h;
-	}
-	p_copy_tex_sub(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (gl_sizei_t)src_w, (gl_sizei_t)src_h);
 
 	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
 	p_viewport(0, 0, (gl_sizei_t)g_width, (gl_sizei_t)g_height);
 	p_use_program(g_quad_prog);
 	p_active_texture(GL_TEXTURE0);
-	p_bind_tex(GL_TEXTURE_2D, g_scale_tex);
+	p_bind_tex(GL_TEXTURE_2D, used_blit ? g_blit_tex : g_scale_tex);
 	p_uniform1i(g_loc_tex, 0);
 	p_bind_buffer(GL_ARRAY_BUFFER, g_quad_vbo);
 	p_vertex_attrib_ptr((gl_uint_t)g_loc_pos, 2, GL_FLOAT, 0, 16, (const void *)0);
@@ -386,6 +434,18 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 	p_draw_arrays(GL_TRIANGLE_STRIP, 0, 4);
 
 	g_frames_sent++;
+	if (used_blit && p_read && (g_frames_sent == 120 || g_frames_sent == 600 || g_frames_sent == 1200)) {
+		p_bind_fbo(GL_FRAMEBUFFER, g_blit_fbo);
+		unsigned char bpx[4] = {0, 0, 0, 0};
+		p_read(g_blit_w / 2, g_blit_h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, bpx);
+		ahb_log("[ahb] blit 结果第 %llu 帧中心 RGBA=%u,%u,%u,%u", g_frames_sent, bpx[0], bpx[1],
+			bpx[2], bpx[3]);
+		if (g_frames_sent >= 600 && bpx[0] == 0 && bpx[1] == 0 && bpx[2] == 0) {
+			g_blit_enabled = 0;
+			ahb_log("[ahb] blit 缩放结果全黑，本会话回退 copy 路径");
+		}
+		p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
+	}
 	static const unsigned long long probe_at[] = {120, 600, 1200, 2400};
 	if (g_probe_next < (int)(sizeof(probe_at) / sizeof(probe_at[0])) &&
 	    g_frames_sent >= probe_at[g_probe_next]) {
@@ -400,6 +460,8 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 			p_enable(GL_BLEND);
 		if (had_cull)
 			p_enable(GL_CULL_FACE);
+		if (had_scissor)
+			p_enable(GL_SCISSOR_TEST);
 	}
 
 	restore_attrib(&attrib[0]);

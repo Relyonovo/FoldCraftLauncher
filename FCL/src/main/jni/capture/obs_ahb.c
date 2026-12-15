@@ -168,6 +168,7 @@ static p_gl_copy_tex_sub_t p_copy_tex_sub;
 #define GL_VIEWPORT 0x0BA2
 #define GL_FRAMEBUFFER 0x8D40
 #define GL_FRAMEBUFFER_BINDING 0x8CA6
+#define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
 #define GL_ACTIVE_TEXTURE 0x84E0
 #define GL_VERTEX_ATTRIB_ARRAY_ENABLED 0x8622
 #define GL_VERTEX_ATTRIB_ARRAY_SIZE 0x8623
@@ -317,7 +318,8 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 	    !p_vertex_attrib_ptr || !p_enable_vertex_attrib || !p_draw_arrays || !p_viewport ||
 	    !p_get_int || !p_enable || !p_is_enabled || !p_gen_tex || !p_bind_tex ||
 	    !p_tex_image || !p_tex_param || !p_active_texture || !p_uniform1i || !p_bind_fbo ||
-	    !p_get_vertex_attrib_iv || !p_get_vertex_attrib_ptr || !p_disable_vertex_attrib)
+	    !p_get_vertex_attrib_iv || !p_get_vertex_attrib_ptr || !p_disable_vertex_attrib ||
+	    !p_get_error)
 		return 0;
 
 	/* 先把会被改动的 GL 状态全存下来：游戏（GL4ES）自己也缓存这些状态，
@@ -326,6 +328,14 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 	gl_int_t prev_active_tex = 0, prev_tex2d = 0, prev_array_buf = 0;
 	p_get_int(GL_CURRENT_PROGRAM, &prev_prog);
 	p_get_int(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+	/* ES3 有独立的 READ 绑定：GL4ES swap 时 DRAW=0 但 READ 可能是它的屏幕 FBO，
+	 * 旧 copy 路径读的就是 READ，所以 blit 的源必须是这里的 READ 值，不是 DRAW。 */
+	gl_int_t prev_read_fbo = prev_fbo;
+	if (p_get_error) {
+		p_get_int(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+		if (p_get_error() != 0)
+			prev_read_fbo = prev_fbo;
+	}
 	p_get_int(GL_VIEWPORT, prev_vp);
 	p_get_int(GL_ACTIVE_TEXTURE, &prev_active_tex);
 	p_active_texture(GL_TEXTURE0);
@@ -378,14 +388,14 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 			if (p_get_error() == 0)
 				break;
 	}
-	p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (gl_uint_t)prev_fbo);
+	p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (gl_uint_t)prev_read_fbo);
 	p_bind_fbo(GL_DRAW_FRAMEBUFFER_EXT, g_scale_fbo);
 	p_blit(0, 0, src_w, src_h, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 	if (g_frames_sent < 3 && p_get_error) {
 		const gl_enum_t blit_err = p_get_error();
 		if (g_frames_sent == 0)
-			ahb_log("[ahb] blit 缩放首帧：源 FBO=%d，glGetError=0x%x", (int)prev_fbo,
-				(unsigned)blit_err);
+			ahb_log("[ahb] blit 缩放首帧：源 FBO draw=%d read=%d，glGetError=0x%x",
+				(int)prev_fbo, (int)prev_read_fbo, (unsigned)blit_err);
 	}
 
 	p_bind_fbo(GL_FRAMEBUFFER, g_fbo[slot]);
@@ -423,6 +433,8 @@ static int draw_into_slot(int slot, int src_w, int src_h)
 	p_bind_buffer(GL_ARRAY_BUFFER, (gl_uint_t)prev_array_buf);
 	p_use_program((gl_uint_t)prev_prog);
 	p_bind_fbo(GL_FRAMEBUFFER, (gl_uint_t)prev_fbo);
+	if (prev_read_fbo != prev_fbo)
+		p_bind_fbo(GL_READ_FRAMEBUFFER_EXT, (gl_uint_t)prev_read_fbo);
 	p_viewport(prev_vp[0], prev_vp[1], (gl_sizei_t)prev_vp[2], (gl_sizei_t)prev_vp[3]);
 	p_bind_tex(GL_TEXTURE_2D, (gl_uint_t)prev_tex2d);
 	p_active_texture((gl_uint_t)prev_active_tex);
@@ -541,7 +553,7 @@ static int load_syms(void)
 	    !p_uniform1i || !p_vertex_attrib_ptr || !p_enable_vertex_attrib || !p_gen_buffer ||
 	    !p_bind_buffer || !p_buffer_data || !p_draw_arrays || !p_viewport || !p_active_texture ||
 	    !p_enable || !p_copy_tex_sub || !p_get_vertex_attrib_iv || !p_get_vertex_attrib_ptr ||
-	    !p_disable_vertex_attrib)
+	    !p_disable_vertex_attrib || !p_get_error)
 		return 0;
 	return 1;
 }

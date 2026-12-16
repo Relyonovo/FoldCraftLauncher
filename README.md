@@ -1,93 +1,79 @@
-> ⚠️ **声明**：本文档由 AI 生成，未经人工审查。
+> 本文档由 AI 生成，未经人工审查。
 
-<div align="center">
-    <img width="75" src="/FCL/src/main/res/drawable/img_app.png"></img>
-</div>
+# Fold Craft Launcher（FCL-OBS 分支）
 
-<h1 align="center">Fold Craft Launcher</h1>
+本仓库是 [FCL-Team/FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher) 1.3.5.2 的分支，在保留原版功能的基础上新增游戏画面采集桥，与 [OBS-Android-PT](https://github.com/Relyonovo/OBS-Android-PT) 的「FCL 游戏源」配套使用。
 
-<div align="center">
+- 应用包名：`com.tungsten.fcl`；本分支 debug 变体为 `com.tungsten.fcl.debug`
+- 当前版本：1.3.5.2
+- 支持架构：`arm64-v8a`
+- 系统要求：Android 8.0（API 26）及以上
 
-[![Android CI](https://github.com/FCL-Team/FoldCraftLauncher/actions/workflows/build.yml/badge.svg)](https://github.com/FCL-Team/FoldCraftLauncher/actions/workflows/build.yml)
-![Downloads](https://img.shields.io/github/downloads/FCL-Team/FoldCraftLauncher/total?style=flat-square&color=f18cb9)
-![Release](https://img.shields.io/github/v/release/FCL-Team/FoldCraftLauncher?style=flat-square&color=f18cb9)
+## 本分支改动
 
-[![Discord](https://img.shields.io/badge/Discord-red?logo=discord&logoColor=white)](https://discord.gg/ffhvuXTwyV)
-[![QQ](https://img.shields.io/badge/QQ-green)](http://qm.qq.com/cgi-bin/qm/qr?_wv=1027&k=LwxydGEvBZJnn09sXOjkQo9tuuLcYwx5&authKey=seyY5pPUCIHMWS5FqVryq926T0G2GarSXetpxxV9DJxBVt%2FPcg1vxN%2F%2FXpsCowyk&noverify=0&group_code=762054349)
-[![Sponsor](https://img.shields.io/badge/sponsor-blue?logo=GitHub-Sponsors)](https://afdian.com/@tungs)
+### OBS 采集桥
 
-</div>
+- 应用启动时在 ART 侧启动采集宿主（`FclAhbHost`），由后台线程分配 3 个 `AHardwareBuffer`，并通过 mmap 文件与游戏侧（HotSpot VM）共享指针、尺寸与序号。
+- 游戏侧在 `eglSwapBuffers` 处取帧，相关代码位于 `FCL/src/main/jni/capture/` 与 `FCL/src/main/jni/fcl/obs_ahb_bridge.c`。
+- 零拷贝路径：游戏侧把帧写入共享缓冲并附带 GPU fence；ART 侧通过 Binder（`ContentResolver.call`，authority `com.obsproject.studio.fclcapture`）把 `HardwareBuffer` 与 fence 交给 OBS。
+- 回退路径：零拷贝不可用时，经 TCP `127.0.0.1:39187` 以 RGBA 帧发送到 OBS。
+- 帧率与采集宽度由 OBS「FCL 游戏源」下发：帧率 1–60，宽度上限 320–1920；默认 30 fps、1280 宽。FCL 内无需额外设置。
+- 需与配套的 OBS 分支同时使用，原版 OBS 无法接收帧。
 
-🌍 **语言**  
-简体中文 | [English](./README_EN.md) | [Русский язык](./README_RU.md)
+### 登录
 
-> 你说得对，但是[「FoldCraft Launcher」](https://github.com/FCL-Team/FoldCraftLauncher)是由[FCL-Team](https://github.com/FCL-Team)基于[HMCL](https://github.com/HMCL-dev/HMCL)的核心功能，使用[PojavLauncher](https://github.com/PojavLauncherTeam/PojavLauncher)后端开发的[Minecraft](https://www.minecraft.net/) [Java](https://baike.baidu.com/item/Java%E5%B9%B3%E5%8F%B0/3793459)版启动器。启动器运行在一个被称作[「安卓」](https://baike.baidu.com/item/android/60243)的系统，在这里，被系统选中的人将被授予「JVM」，导引[Java](https://baike.baidu.com/item/Java%E5%B9%B3%E5%8F%B0/3793459)之力。你将扮演一位名为「小白」的神秘用户，在自由的使用中安装不同版本、各有千秋独特的[模组](https://baike.baidu.com/item/%E6%A8%A1%E7%BB%84/58377440)，和它们一起运行，找出崩溃闪退的原因，同时逐步发掘「xxException:」的真相。
+- 设备码登录适配 v1 端点：`login.live.com/oauth20_connect.srf` 与 `login.live.com/oauth20_token.srf`。
+- 设备码请求显式携带 `response_type=device_code`，换令牌时使用 `device_code` 参数。
+- 未配置时默认使用公开的 Minecraft 启动器 client ID；可通过 `local.properties` 的 `oauth.api.key` 或环境变量 `OAUTH_API_KEY` 覆盖为自建 Azure 应用的 client ID。
 
-> ✨ **项目简介**  
-> 「Fold Craft Launcher」是由FCL团队开发的Android平台Minecraft: Java Edition启动器。基于[HMCL](https://github.com/HMCL-dev/HMCL)的核心功能，使用[Amethyst-Android](https://github.com/AngelAuraMC/Amethyst-Android)后端，让您能在移动设备上畅玩Java版MC，支持模组加载与全版本运行。
+### 构建
 
----
+- GitHub Actions 仅构建 `arm64-v8a`。
+- 调试构建使用 `-Djre=none`，不打包内置 Java 运行时（约 93 MB），用于生成瘦身 debug 包。
 
-## 🚀 核心特性
+### 原版功能
 
-✅ **全版本支持**  
-- 原生支持 Minecraft 全版本（包括最新快照）
-- 模组加载器支持：Forge/NeoForge/LiteLoader/OptiFine/Fabric/Quilt/Cleanroom...
+启动器、Minecraft 全版本与模组加载器支持、多版本 Java 运行时、虚拟鼠标与自定义按键映射、渲染器插件、光影支持、资源管理、主题定制等功能保持不变，详见 [上游仓库](https://github.com/FCL-Team/FoldCraftLauncher)。
 
-⚙️ **功能亮点**  
-- 内置多版本 Java 运行时（Java 8/17/21/25）同时支持导入Java
-- 虚拟鼠标与自定义按键映射
-- 支持 FCL/ZalithLauncher2 控制布局互转，导入 ZL2 布局自动转换
-- 光影支持（需VirGL/Zink/MG渲染器）
-- 动态资源管理（模组/整合包/材质/光影/存档）
-- 个性化主题定制（背景/颜色方案）
-- 支持[渲染器插件化](https://github.com/ShirosakiMio/FCLRendererPlugin)
+## 构建与安装（GitHub Actions）
 
----
+1. 打开 Actions → `Build` → `Run workflow` 手动触发（也可以在 push 或 PR 时自动触发）。
+2. 在运行记录的 Artifacts 中下载 `app-arm64`，解压后得到 APK。
+3. 本分支的调试构建命令为 `./gradlew assemblefordebug -Darch=arm64 -Djre=none`；release 构建步骤仅在仓库属主为 FCL-Team 时执行。
+4. `-Djre=none` 的产物不含内置 Java 运行时：
+   - 已安装过带运行时的完整包时，可直接覆盖安装；
+   - 全新安装需先安装一次完整包，或在本地执行不带 `-Djre=none` 的 `./gradlew assemblefordebug -Darch=arm64`。
+5. debug 变体使用仓库根目录的 `debug-key.jks` 签名，包名为 `com.tungsten.fcl.debug`，可与官方版共存。
+6. 本地构建需要 JDK 17 与 Android SDK/NDK。
 
-## 🎮 使用截图
+## 与 OBS 配合使用
 
-<div align="center">
-  <img src="/.github/images/ui_main_light.jpg" width="30%" alt="浅色界面">
-  <img src="/.github/images/ui_main_dark.jpg" width="30%" alt="深色界面">
-  <img src="/.github/images/game.jpg" width="30%" alt="游戏画面">
-</div>
+1. 安装 OBS-Android-PT 与本分支 APK。
+2. 启动 FCL 并进入 Minecraft 游戏。
+3. 在 OBS 中添加来源「FCL 游戏源」，按来源属性设置采集帧率、分辨率上限、音频与直采。
+4. 查看来源属性中的「状态」，确认 FCL 已连接且正常收帧。
 
----
+## 已知限制
 
-## 📜 开源协议
+- 采集依赖 FCL 的 EGL 渲染桥钩子（`eglSwapBuffers`），目前仅在 GL4ES（Krypton Wrapper）渲染路径下验证，其他渲染器（Vulkan、Zink、MobileGlues 等）未验证。
+- 默认 client ID 属于公开的第三方应用身份，仅用于设备码登录；若微软调整其可用性导致登录失败，请配置自建 Azure 应用的 client ID。
+- debug 签名包与正式签名包不能互相覆盖安装。
+- CI 产物为不含内置 Java 运行时的瘦身 debug 包，全新安装需先安装完整包。
 
-本项目采用 **[GPL-3.0 License](https://www.gnu.org/licenses/gpl-3.0.html)** 授权
+## 开源协议与致谢
 
----
+本项目采用 [GPL-3.0 License](https://www.gnu.org/licenses/gpl-3.0.html) 授权，见 [LICENSE](LICENSE)。本分支为社区修改版，与 FCL-Team 无关。
 
-## 🌍 翻译
+上游项目：
 
-欢迎参与翻译！本项目通过 [Weblate](https://hosted.weblate.org/projects/foldcraftlauncher/) 管理本地化，无需安装任何工具，直接在网页上贡献翻译即可。
-
----
-
-## 🤝 贡献与致谢
-### 贡献者墙
-<a href="https://github.com/FCL-Team/FoldCraftLauncher/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=FCL-Team/FoldCraftLauncher" />
-</a>
-
-### 相关项目
+- [FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher)
 - [HMCL](https://github.com/HMCL-dev/HMCL)：核心功能来源（fclcore 移植自 `org.jackhuang.hmcl`）
-- [Boat 及其相关项目](https://github.com/AOF-Dev/Boat)
 - [Amethyst-Android](https://github.com/AngelAuraMC/Amethyst-Android)（PojavLauncher Android fork）：JVM 启动与渲染后端
+- [Boat 及其相关项目](https://github.com/AOF-Dev/Boat)
 - [authlib-injector](https://github.com/yushijinhun/authlib-injector)
-- [EasyTier](https://github.com/EasyTier/EasyTier)：局域网联机组网底层
-- [Terracotta](https://github.com/burningtnt/Terracotta)：基于 EasyTier 的联机方案（Terracotta 模块 JNI 封装）
-- [TouchController](https://github.com/TouchController/TouchController)：触摸控制器依赖
-- [NG-GL4ES](https://github.com/ShirosakiMio/NG-GL4ES)：gl4es fork 渲染器
-- [FCLRendererPlugin](https://github.com/ShirosakiMio/FCLRendererPlugin)：渲染器插件扩展
-- [FCLDriverPlugin](https://github.com/FCL-Team/FCLDriverPlugin)：驱动（Turnip 等）插件扩展
+- [EasyTier](https://github.com/EasyTier/EasyTier) / [Terracotta](https://github.com/burningtnt/Terracotta)
 
 ### 依赖
-
-本启动器使用了以下开源库：
 
 | 库 | 版权 | 许可证 | 官方链接 |
 |---|---|---|---|

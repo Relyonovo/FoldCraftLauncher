@@ -1,3 +1,5 @@
+> ⚠️ **声明**：本文档由 AI 生成，未经人工审查。
+
 <div align="center">
     <img width="75" src="/FCL/src/main/res/drawable/img_app.png"></img>
 </div>

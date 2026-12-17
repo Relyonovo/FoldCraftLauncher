@@ -141,11 +141,11 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
             setBusy(false)
             if (error != null || result == null) {
                 binding.status.text = "登录失败：" + errorText(error)
-                return@submit
+            } else {
+                session = result
+                binding.status.text = "登录成功（账号 ${result.userId}），搜索要进入的服务器"
+                showMode(Mode.SEARCH)
             }
-            session = result
-            binding.status.text = "登录成功（账号 ${result.userId}），搜索要进入的服务器"
-            showMode(Mode.SEARCH)
         }
     }
 
@@ -161,15 +161,15 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
             setBusy(false)
             if (error != null || result == null) {
                 binding.status.text = "搜索失败：" + errorText(error)
-                return@submit
-            }
-            servers = result
-            if (result.isEmpty()) {
-                binding.status.text = "没有找到服务器"
             } else {
-                binding.status.text = "找到 ${result.size} 个服务器，点击选择"
+                servers = result
+                if (result.isEmpty()) {
+                    binding.status.text = "没有找到服务器"
+                } else {
+                    binding.status.text = "找到 ${result.size} 个服务器，点击选择"
+                }
+                setList(result.map { it.toString() })
             }
-            setList(result.map { it.toString() })
         }
     }
 
@@ -205,16 +205,14 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                     setBusy(false)
                     if (error2 != null || result2 == null) {
                         binding.status.text = "无法进入：" + errorText(error2)
-                        return@submit
-                    }
-                    if (result2.roles.isEmpty()) {
+                    } else if (result2.roles.isEmpty()) {
                         binding.status.text = "该服务器没有角色，请先在网易客户端创建角色"
-                        return@submit
+                    } else {
+                        selectedInfo = result2.info
+                        selectedEndpoint = result2.endpoint
+                        roles = result2.roles
+                        showMode(Mode.ROLES)
                     }
-                    selectedInfo = result2.info
-                    selectedEndpoint = result2.endpoint
-                    roles = result2.roles
-                    showMode(Mode.ROLES)
                 }
             }
             Mode.ROLES -> {

@@ -89,7 +89,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 binding.input.minLines = 1
                 binding.input.maxLines = 1
                 binding.input.gravity = android.view.Gravity.CENTER_VERTICAL
-                binding.input.text.clear()
+                binding.input.setText("")
                 binding.action.text = "搜索"
                 binding.list.visibility = View.VISIBLE
                 setList(servers.map { it.toString() })
@@ -236,12 +236,14 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         }
     }
 
-    private fun setBusy(value: Boolean, status: String) {
+    private fun setBusy(value: Boolean, status: String? = null) {
         busy = value
         binding.action.isEnabled = !value
         binding.back.isEnabled = !value
         binding.input.isEnabled = !value
-        binding.status.text = status
+        if (status != null) {
+            binding.status.text = status
+        }
     }
 
     private fun errorText(error: Throwable?): String {

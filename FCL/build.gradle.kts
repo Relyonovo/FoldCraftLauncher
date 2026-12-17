@@ -227,7 +227,10 @@ androidComponents {
         // 而是按架构注册为生成源；arch 变化会让 Sync 任务重新执行，mergeAssets 随之重跑，避免产物残留旧架构文件。
         // -Djre=none：不打包内置 Java 运行时（约 93MB），用于自己迭代的瘦身包。
         // 运行时在首次安装时已解压到应用私有目录，升级安装不会删除，因此该模式下仍可正常启动。
-        if (System.getProperty("jre") != "none") {
+        // netease-unbox 分支要从零安装给手机用，CI 即使传 -Djre=none 也打包运行时；
+        // 离开该分支后条件恢复原样，不影响 main 的瘦身构建。
+        val bundleJre = System.getProperty("jre") != "none" || System.getenv("GITHUB_REF_NAME") == "netease-unbox"
+        if (bundleJre) {
             if (System.getProperty("arch", "all") != "all") {
                 variant.sources.assets?.addGeneratedSourceDirectory(filterJreAssets) { it.outputDir }
             } else {

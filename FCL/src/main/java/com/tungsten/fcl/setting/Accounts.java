@@ -67,6 +67,8 @@ import com.tungsten.fclcore.auth.authlibinjector.BoundAuthlibInjectorAccountFact
 import com.tungsten.fclcore.auth.microsoft.MicrosoftAccount;
 import com.tungsten.fclcore.auth.microsoft.MicrosoftAccountFactory;
 import com.tungsten.fclcore.auth.microsoft.MicrosoftService;
+import com.tungsten.fclcore.auth.netease.NetEaseAccount;
+import com.tungsten.fclcore.auth.netease.NetEaseAccountFactory;
 import com.tungsten.fclcore.auth.offline.OfflineAccount;
 import com.tungsten.fclcore.auth.offline.OfflineAccountFactory;
 import com.tungsten.fclcore.auth.yggdrasil.RemoteAuthenticationException;
@@ -105,7 +107,8 @@ public final class Accounts {
     public static final OfflineAccountFactory FACTORY_OFFLINE = new OfflineAccountFactory(AUTHLIB_INJECTOR_DOWNLOADER);
     public static final AuthlibInjectorAccountFactory FACTORY_AUTHLIB_INJECTOR = new AuthlibInjectorAccountFactory(AUTHLIB_INJECTOR_DOWNLOADER, Accounts::getOrCreateAuthlibInjectorServer);
     public static final MicrosoftAccountFactory FACTORY_MICROSOFT = new MicrosoftAccountFactory(new MicrosoftService(OAUTH_CALLBACK));
-    public static final List<AccountFactory<?>> FACTORIES = immutableListOf(FACTORY_OFFLINE, FACTORY_MICROSOFT, FACTORY_AUTHLIB_INJECTOR);
+    public static final NetEaseAccountFactory FACTORY_NETEASE = new NetEaseAccountFactory();
+    public static final List<AccountFactory<?>> FACTORIES = immutableListOf(FACTORY_OFFLINE, FACTORY_MICROSOFT, FACTORY_NETEASE, FACTORY_AUTHLIB_INJECTOR);
 
     // ==== login type / account factory mapping ====
     private static final Map<String, AccountFactory<?>> type2factory = new HashMap<>();
@@ -115,6 +118,7 @@ public final class Accounts {
         type2factory.put("offline", FACTORY_OFFLINE);
         type2factory.put("authlibInjector", FACTORY_AUTHLIB_INJECTOR);
         type2factory.put("microsoft", FACTORY_MICROSOFT);
+        type2factory.put("netease", FACTORY_NETEASE);
 
         type2factory.forEach((type, factory) -> factory2type.put(factory, type));
     }
@@ -147,6 +151,8 @@ public final class Accounts {
             return FACTORY_AUTHLIB_INJECTOR;
         else if (account instanceof MicrosoftAccount)
             return FACTORY_MICROSOFT;
+        else if (account instanceof NetEaseAccount)
+            return FACTORY_NETEASE;
         else
             throw new IllegalArgumentException("Failed to determine account type: " + account);
     }
@@ -444,7 +450,8 @@ public final class Accounts {
     private static final Map<AccountFactory<?>, Integer> unlocalizedLoginTypeNames = mapOf(
             pair(Accounts.FACTORY_OFFLINE, R.string.account_methods_offline),
             pair(Accounts.FACTORY_AUTHLIB_INJECTOR, R.string.account_methods_authlib_injector),
-            pair(Accounts.FACTORY_MICROSOFT, R.string.account_methods_microsoft));
+            pair(Accounts.FACTORY_MICROSOFT, R.string.account_methods_microsoft),
+            pair(Accounts.FACTORY_NETEASE, R.string.account_methods_netease));
 
     public static String getLocalizedLoginTypeName(Context context, AccountFactory<?> factory) {
         return context.getString(unlocalizedLoginTypeNames.get(factory));

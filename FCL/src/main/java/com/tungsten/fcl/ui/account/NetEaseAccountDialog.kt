@@ -1,0 +1,265 @@
+package com.tungsten.fcl.ui.account
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import com.tungsten.fcl.databinding.DialogNeteaseBinding
+import com.tungsten.fcl.setting.Accounts
+import com.tungsten.fcl.ui.UIManager
+import com.tungsten.fclcore.auth.netease.NetEaseAccount
+import com.tungsten.fclcore.auth.netease.NetEaseClient
+import com.tungsten.fcllibrary.component.dialog.FCLDialog
+import com.tungsten.fcllibrary.util.ConvertUtils
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * Sauth login plus server and character picker for the NetEase 1.7.10 proxy flow.
+ * The picked server and role are stored on the resulting [NetEaseAccount].
+ */
+class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
+
+    private val binding: DialogNeteaseBinding = DialogNeteaseBinding.inflate(layoutInflater)
+    private val main = Handler(Looper.getMainLooper())
+    private val executor: ExecutorService = Executors.newSingleThreadExecutor()
+
+    private var mode = Mode.LOGIN
+    private var session: NetEaseClient.Session? = null
+    private var servers: List<NetEaseClient.Server> = emptyList()
+    private var roles: List<String> = emptyList()
+    private var selectedServer: NetEaseClient.Server? = null
+    private var selectedInfo: NetEaseClient.ServerInfo? = null
+    private var selectedEndpoint: NetEaseClient.Endpoint? = null
+    private var busy = false
+
+    private enum class Mode { LOGIN, SEARCH, ROLES }
+
+    private data class ServerSelection(
+        val info: NetEaseClient.ServerInfo,
+        val roles: List<String>,
+        val endpoint: NetEaseClient.Endpoint
+    )
+
+    init {
+        window?.setLayout(ConvertUtils.dip2px(context, 400f), ViewGroup.LayoutParams.WRAP_CONTENT)
+        setContentView(binding.root)
+        setCancelable(true)
+        binding.action.setOnClickListener { onAction() }
+        binding.back.setOnClickListener { onBack() }
+        binding.cancel.setOnClickListener { dismiss() }
+        binding.list.setOnItemClickListener { _, _, position, _ -> onServerOrRole(position) }
+        showMode(Mode.LOGIN)
+    }
+
+    override fun dismiss() {
+        super.dismiss()
+        executor.shutdownNow()
+    }
+
+    private fun showMode(next: Mode) {
+        mode = next
+        binding.input.isEnabled = true
+        binding.action.isEnabled = true
+        binding.action.visibility = View.VISIBLE
+        binding.list.visibility = View.GONE
+        binding.input.visibility = View.VISIBLE
+        binding.back.visibility = View.VISIBLE
+        binding.list.adapter = null
+        when (next) {
+            Mode.LOGIN -> {
+                binding.title.text = "网易账号（1.7.10 脱盒）"
+                binding.status.text = "粘贴 Sauth/Cookie 登录"
+                binding.input.hint = "粘贴 Sauth / Cookie（整段 JSON 也可以）"
+                binding.input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                binding.input.minLines = 3
+                binding.input.maxLines = 8
+                binding.input.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                binding.action.text = "登录"
+                binding.back.visibility = View.GONE
+            }
+            Mode.SEARCH -> {
+                binding.title.text = if (session == null) "网易账号" else "网易服务器"
+                binding.status.text = "搜索要进入的 1.7.10 服务器"
+                binding.input.hint = "输入服务器名称"
+                binding.input.inputType = InputType.TYPE_CLASS_TEXT
+                binding.input.minLines = 1
+                binding.input.maxLines = 1
+                binding.input.gravity = android.view.Gravity.CENTER_VERTICAL
+                binding.input.text.clear()
+                binding.action.text = "搜索"
+                binding.list.visibility = View.VISIBLE
+                setList(servers.map { it.toString() })
+            }
+            Mode.ROLES -> {
+                binding.title.text = selectedInfo?.name ?: selectedServer?.name ?: "选择角色"
+                binding.status.text = "选择要进入服务器的角色"
+                binding.input.visibility = View.GONE
+                binding.action.visibility = View.GONE
+                binding.list.visibility = View.VISIBLE
+                setList(roles)
+            }
+        }
+    }
+
+    private fun setList(items: List<String>) {
+        binding.list.adapter = ArrayAdapter(context, android.R.layout.simple_list_item_1, items)
+    }
+
+    private fun onBack() {
+        if (busy) return
+        when (mode) {
+            Mode.ROLES -> showMode(Mode.SEARCH)
+            Mode.SEARCH -> {
+                session = null
+                showMode(Mode.LOGIN)
+            }
+            else -> Unit
+        }
+    }
+
+    private fun onAction() {
+        if (busy) return
+        when (mode) {
+            Mode.LOGIN -> login()
+            Mode.SEARCH -> search()
+            else -> Unit
+        }
+    }
+
+    private fun login() {
+        val raw = binding.input.text?.toString().orEmpty().trim()
+        if (raw.isEmpty()) {
+            binding.status.text = "请先粘贴 Sauth/Cookie"
+            return
+        }
+        setBusy(true, "正在登录网易账号…")
+        submit({ NetEaseClient.loginWithSauth(raw) }) { result, error ->
+            setBusy(false)
+            if (error != null || result == null) {
+                binding.status.text = "登录失败：" + errorText(error)
+                return@submit
+            }
+            session = result
+            binding.status.text = "登录成功（账号 ${result.userId}），搜索要进入的服务器"
+            showMode(Mode.SEARCH)
+        }
+    }
+
+    private fun search() {
+        val current = session ?: return
+        val keyword = binding.input.text?.toString().orEmpty().trim()
+        if (keyword.isEmpty()) {
+            binding.status.text = "请输入服务器名称"
+            return
+        }
+        setBusy(true, "正在搜索服务器…")
+        submit({ NetEaseClient.searchServers(current, keyword) }) { result, error ->
+            setBusy(false)
+            if (error != null || result == null) {
+                binding.status.text = "搜索失败：" + errorText(error)
+                return@submit
+            }
+            servers = result
+            if (result.isEmpty()) {
+                binding.status.text = "没有找到服务器"
+            } else {
+                binding.status.text = "找到 ${result.size} 个服务器，点击选择"
+            }
+            setList(result.map { it.toString() })
+        }
+    }
+
+    private fun onServerOrRole(position: Int) {
+        if (busy) return
+        when (mode) {
+            Mode.SEARCH -> {
+                val server = servers.getOrNull(position) ?: return
+                val current = session ?: return
+                selectedServer = server
+                if (server.id.isEmpty()) {
+                    binding.status.text = "服务器缺少 ID"
+                    return
+                }
+                setBusy(true, "正在检查服务器版本和角色…")
+                submit({
+                    val info = NetEaseClient.fetchServerInfo(current, server.id)
+                    if (info.versions.none { it.trim() == "1.7.10" }) {
+                        throw IllegalStateException("该服务器不支持 Java 1.7.10（支持：" + info.versions.joinToString(", ") + "）")
+                    }
+                    val roleList = NetEaseClient.fetchRoles(current, server.id)
+                    val endpoint = try {
+                        NetEaseClient.fetchServerAddress(current, server.id)
+                    } catch (e: Exception) {
+                        if (info.fallbackHost.isNotEmpty() && info.fallbackPort > 0) {
+                            NetEaseClient.Endpoint(info.fallbackHost, info.fallbackPort)
+                        } else {
+                            throw e
+                        }
+                    }
+                    ServerSelection(info, roleList, endpoint)
+                }) { result2, error2 ->
+                    setBusy(false)
+                    if (error2 != null || result2 == null) {
+                        binding.status.text = "无法进入：" + errorText(error2)
+                        return@submit
+                    }
+                    if (result2.roles.isEmpty()) {
+                        binding.status.text = "该服务器没有角色，请先在网易客户端创建角色"
+                        return@submit
+                    }
+                    selectedInfo = result2.info
+                    selectedEndpoint = result2.endpoint
+                    roles = result2.roles
+                    showMode(Mode.ROLES)
+                }
+            }
+            Mode.ROLES -> {
+                val role = roles.getOrNull(position) ?: return
+                val current = session ?: return
+                val server = selectedServer ?: return
+                val info = selectedInfo ?: return
+                val endpoint = selectedEndpoint ?: return
+                try {
+                    val account = NetEaseAccount(current, server.id,
+                        info.name.ifEmpty { server.name }, endpoint.host, endpoint.port, role)
+                    Accounts.addAccount(account)
+                    Accounts.setSelectedAccount(account)
+                    UIManager.instance.accountUI.loadAccounts()
+                    dismiss()
+                } catch (e: Exception) {
+                    binding.status.text = "添加账号失败：" + errorText(e)
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun setBusy(value: Boolean, status: String) {
+        busy = value
+        binding.action.isEnabled = !value
+        binding.back.isEnabled = !value
+        binding.input.isEnabled = !value
+        binding.status.text = status
+    }
+
+    private fun errorText(error: Throwable?): String {
+        if (error == null) return "未知错误"
+        val message = error.message
+        return if (message.isNullOrBlank()) error.javaClass.simpleName else message
+    }
+
+    private fun <T> submit(work: () -> T, done: (T?, Throwable?) -> Unit) {
+        executor.execute {
+            try {
+                val result = work()
+                main.post { if (isShowing) done(result, null) }
+            } catch (t: Throwable) {
+                main.post { if (isShowing) done(null, t) }
+            }
+        }
+    }
+}

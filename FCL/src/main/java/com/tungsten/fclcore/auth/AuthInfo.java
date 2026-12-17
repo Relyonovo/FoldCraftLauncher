@@ -76,4 +76,12 @@ public class AuthInfo {
     public Arguments getLaunchArguments(LaunchOptions options) throws IOException {
         return null;
     }
+
+    /**
+     * Optional server address that overrides the version's "Join server" setting. The NetEase
+     * account uses this to redirect the vanilla client through the loopback authentication proxy.
+     */
+    public String getServerIpOverride() {
+        return null;
+    }
 }

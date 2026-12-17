@@ -21,6 +21,7 @@ public class AccountUI extends FCLCommonUI implements View.OnClickListener {
     private LinearLayoutCompat addOfflineAccount;
     private LinearLayoutCompat addMicrosoftAccount;
     private LinearLayoutCompat addLoginServer;
+    private LinearLayoutCompat addNetEaseAccount;
 
     private RecyclerView recyclerView;
     private AccountListAdapter accountListAdapter;
@@ -36,9 +37,11 @@ public class AccountUI extends FCLCommonUI implements View.OnClickListener {
         addOfflineAccount = findViewById(R.id.offline);
         addMicrosoftAccount = findViewById(R.id.microsoft);
         addLoginServer = findViewById(R.id.add_login_server);
+        addNetEaseAccount = findViewById(R.id.netease);
         addOfflineAccount.setOnClickListener(this);
         addMicrosoftAccount.setOnClickListener(this);
         addLoginServer.setOnClickListener(this);
+        addNetEaseAccount.setOnClickListener(this);
 
         recyclerView = findViewById(R.id.recycler_view);
         recyclerView.setLayoutManager(new LinearLayoutManager(getContext()));
@@ -74,6 +77,10 @@ public class AccountUI extends FCLCommonUI implements View.OnClickListener {
         }
         if (view == addLoginServer) {
             AddAuthlibInjectorServerDialog dialog = new AddAuthlibInjectorServerDialog(getContext());
+            dialog.show();
+        }
+        if (view == addNetEaseAccount) {
+            NetEaseAccountDialog dialog = new NetEaseAccountDialog(getContext());
             dialog.show();
         }
     }

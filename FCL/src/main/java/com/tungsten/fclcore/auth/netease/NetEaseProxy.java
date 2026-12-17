@@ -1,0 +1,553 @@
+package com.tungsten.fclcore.auth.netease;
+
+import com.google.gson.JsonObject;
+import com.tungsten.fclcore.util.Logging;
+
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.SecureRandom;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
+import java.util.List;
+import java.util.logging.Level;
+
+import javax.crypto.Cipher;
+import javax.crypto.CipherInputStream;
+import javax.crypto.CipherOutputStream;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
+/**
+ * Loopback Minecraft 1.7.10 proxy. The client sees a normal offline server on 127.0.0.1; the
+ * upstream connection performs NetEase's 1.7.10 Yggdrasil handshake and AES encryption for the
+ * client. The game itself only needs a vanilla 1.7.10 installation from FCL.
+ */
+public final class NetEaseProxy {
+
+    private static final NetEaseProxy INSTANCE = new NetEaseProxy();
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final String EMPTY_MODS = "{\"mods\":[]}";
+
+    private ServerSocket listener;
+    private Target currentTarget;
+    private int currentPort;
+
+    private NetEaseProxy() {
+    }
+
+    public static NetEaseProxy get() {
+        return INSTANCE;
+    }
+
+    public static final class Target {
+        public final String userId;
+        public final String token;
+        public final String launcherVersion;
+        public final String serverId;
+        public final String serverName;
+        public final String host;
+        public final int port;
+        public final String roleName;
+        public final String modInfo;
+
+        public Target(String userId, String token, String launcherVersion, String serverId, String serverName,
+                      String host, int port, String roleName, String modInfo) {
+            this.userId = userId;
+            this.token = token;
+            this.launcherVersion = launcherVersion;
+            this.serverId = serverId;
+            this.serverName = serverName;
+            this.host = host;
+            this.port = port;
+            this.roleName = roleName;
+            this.modInfo = modInfo == null || modInfo.isEmpty() ? EMPTY_MODS : modInfo;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof Target)) {
+                return false;
+            }
+            Target other = (Target) o;
+            return port == other.port && host.equals(other.host) && userId.equals(other.userId)
+                    && token.equals(other.token) && serverId.equals(other.serverId)
+                    && roleName.equals(other.roleName) && launcherVersion.equals(other.launcherVersion)
+                    && modInfo.equals(other.modInfo);
+        }
+
+        @Override
+        public int hashCode() {
+            return (userId + token + serverId + roleName + host + port).hashCode();
+        }
+    }
+
+    /** Starts (or reuses) the loopback listener and returns the "host:port" the game should join. */
+    public synchronized String start(Target target) throws IOException {
+        if (listener != null && target.equals(currentTarget)) {
+            return "127.0.0.1:" + currentPort;
+        }
+        closeListener();
+        ServerSocket socket = new ServerSocket();
+        socket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 8);
+        listener = socket;
+        currentTarget = target;
+        currentPort = socket.getLocalPort();
+        Thread accept = new Thread(() -> acceptLoop(socket, target), "FCL-NetEaseProxy");
+        accept.setDaemon(true);
+        accept.start();
+        Logging.LOG.log(Level.INFO, "NetEase proxy listening on 127.0.0.1:" + currentPort
+                + " -> " + target.host + ":" + target.port);
+        return "127.0.0.1:" + currentPort;
+    }
+
+    private synchronized void closeListener() {
+        ServerSocket socket = listener;
+        listener = null;
+        currentTarget = null;
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void acceptLoop(ServerSocket socket, Target target) {
+        while (!socket.isClosed()) {
+            try {
+                final Socket client = socket.accept();
+                Thread worker = new Thread(() -> handleClient(client, target), "FCL-NetEaseProxyConn");
+                worker.setDaemon(true);
+                worker.start();
+            } catch (IOException e) {
+                if (!socket.isClosed()) {
+                    Logging.LOG.log(Level.WARNING, "NetEase proxy accept failed", e);
+                }
+                return;
+            }
+        }
+    }
+
+    private void handleClient(Socket client, Target target) {
+        Socket upstream = null;
+        boolean handedOff = false;
+        try {
+            client.setTcpNoDelay(true);
+            client.setSoTimeout(45000);
+            InputStream clientIn = client.getInputStream();
+            OutputStream clientOut = client.getOutputStream();
+
+            MinecraftPacket handshake = readPacket(clientIn);
+            PacketReader handshakeReader = new PacketReader(handshake.data);
+            if (handshakeReader.readVarInt() != 0) {
+                throw new IOException("Unexpected handshake packet");
+            }
+            int protocol = handshakeReader.readVarInt();
+            handshakeReader.readString();
+            handshakeReader.readUnsignedShort();
+            int nextState = handshakeReader.readVarInt();
+            if (protocol != 5) {
+                sendLoginDisconnect(clientOut, "网易脱盒目前只支持 Java 1.7.10");
+                return;
+            }
+            if (nextState != 2) {
+                throw new IOException("Unexpected Minecraft next state " + nextState);
+            }
+
+            MinecraftPacket loginStart = readPacket(clientIn);
+            PacketReader loginReader = new PacketReader(loginStart.data);
+            if (loginReader.readVarInt() != 0) {
+                throw new IOException("Unexpected login start packet");
+            }
+            loginReader.readString();
+
+            upstream = new Socket();
+            upstream.setTcpNoDelay(true);
+            upstream.setSoTimeout(45000);
+            upstream.connect(new InetSocketAddress(target.host, target.port), 15000);
+
+            OutputStream upstreamOut = upstream.getOutputStream();
+            InputStream upstreamIn = upstream.getInputStream();
+            writePacket(upstreamOut, buildHandshake(protocol, target.host, target.port));
+            writePacket(upstreamOut, buildLoginStart(target.roleName));
+
+            MinecraftPacket first = readPacket(upstreamIn);
+            if (first.id != 0x01) {
+                writePacket(clientOut, first.data);
+                return;
+            }
+
+            PacketReader encryption = new PacketReader(first.data);
+            encryption.readVarInt();
+            String serverId = encryption.readString();
+            byte[] publicKey = encryption.readShortBytes();
+            byte[] verifyToken = encryption.readShortBytes();
+            byte[] secretKey = new byte[16];
+            RANDOM.nextBytes(secretKey);
+            String serverHash = NetEaseCrypto.minecraftServerHash(serverId, secretKey, publicKey);
+
+            try {
+                NetEaseClient.interconnGameStart(
+                        new NetEaseClient.Session(target.userId, target.token, "", target.launcherVersion),
+                        target.serverId);
+            } catch (Exception e) {
+                Logging.LOG.log(Level.WARNING, "NetEase interconn game-start failed", e);
+            }
+            authenticate(target, serverHash);
+
+            Cipher rsa = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+            rsa.init(Cipher.ENCRYPT_MODE, KeyFactory.getInstance("RSA")
+                    .generatePublic(new X509EncodedKeySpec(publicKey)));
+            byte[] encryptedSecret = rsa.doFinal(secretKey);
+            byte[] encryptedVerifyToken = rsa.doFinal(verifyToken);
+            writePacket(upstreamOut, buildEncryptionResponse(encryptedSecret, encryptedVerifyToken));
+
+            Cipher decrypt = Cipher.getInstance("AES/CFB8/NoPadding");
+            decrypt.init(Cipher.DECRYPT_MODE, new SecretKeySpec(secretKey, "AES"), new IvParameterSpec(secretKey));
+            Cipher encrypt = Cipher.getInstance("AES/CFB8/NoPadding");
+            encrypt.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(secretKey, "AES"), new IvParameterSpec(secretKey));
+            InputStream encryptedIn = new CipherInputStream(upstreamIn, decrypt);
+            OutputStream encryptedOut = new CipherOutputStream(upstreamOut, encrypt);
+
+            MinecraftPacket success = readPacket(encryptedIn);
+            if (success.id == 0x00) {
+                writePacket(clientOut, success.data);
+                return;
+            }
+            if (success.id != 0x02) {
+                throw new IOException("Unexpected Minecraft login packet 0x" + Integer.toHexString(success.id));
+            }
+            writePacket(clientOut, success.data);
+            client.setSoTimeout(0);
+            upstream.setSoTimeout(0);
+
+            final Socket finalUpstream = upstream;
+            final InputStream finalClientIn = clientIn;
+            final OutputStream finalClientOut = clientOut;
+            final OutputStream finalEncryptedOut = encryptedOut;
+            final InputStream finalEncryptedIn = encryptedIn;
+            Thread upstreamToClient = new Thread(
+                    () -> relay(finalEncryptedIn, finalClientOut, client, finalUpstream), "FCL-NetEaseProxyUp");
+            Thread clientToUpstream = new Thread(
+                    () -> relay(finalClientIn, finalEncryptedOut, client, finalUpstream), "FCL-NetEaseProxyDown");
+            upstreamToClient.setDaemon(true);
+            clientToUpstream.setDaemon(true);
+            upstreamToClient.start();
+            clientToUpstream.start();
+            handedOff = true;
+            upstream = null;
+        } catch (Exception e) {
+            Logging.LOG.log(Level.WARNING, "NetEase proxy connection failed", e);
+            try {
+                if (client.isConnected() && !client.isClosed()) {
+                    sendLoginDisconnect(client.getOutputStream(), "网易进服失败：" + safeMessage(e));
+                }
+            } catch (Exception ignored) {
+            }
+        } finally {
+            if (!handedOff) {
+                if (upstream != null) {
+                    try {
+                        upstream.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                try {
+                    client.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    private void authenticate(Target target, String serverHash) throws IOException {
+        List<NetEaseClient.Endpoint> servers = NetEaseClient.fetchAuthServers();
+        if (servers.isEmpty()) {
+            throw new IOException("未找到网易认证服务器");
+        }
+        Exception last = null;
+        for (NetEaseClient.Endpoint server : servers) {
+            try {
+                authenticateOnce(target, serverHash, server);
+                return;
+            } catch (Exception e) {
+                last = e;
+            }
+        }
+        throw new IOException("网易进服认证失败", last);
+    }
+
+    private void authenticateOnce(Target target, String serverHash, NetEaseClient.Endpoint server) throws IOException {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(server.host, server.port), 10000);
+            socket.setSoTimeout(30000);
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            byte[] context = readLeFrame(input);
+            if (context.length != 272) {
+                throw new IOException("网易认证握手长度错误：" + context.length);
+            }
+            byte[] remoteKey = Arrays.copyOf(context, 16);
+            output.write(NetEaseCrypto.authHandshake(
+                    Integer.parseInt(target.userId), target.token, context, NetEaseCrypto.GAME_VERSION,
+                    target.launcherVersion, NetEaseCrypto.DEFAULT_CRC_SALT));
+            output.flush();
+            byte[] status = readLeFrame(input);
+            if (status.length == 0 || status[0] != 0) {
+                throw new IOException("网易认证握手被拒绝" + (status.length == 0 ? "" : "（" + (status[0] & 0xFF) + "）"));
+            }
+
+            NetEaseCrypto.ChaChaCipher encrypt = NetEaseCrypto.authCipher(target.token, remoteKey, true);
+            NetEaseCrypto.ChaChaCipher decrypt = NetEaseCrypto.authCipher(target.token, remoteKey, false);
+            byte[] body = NetEaseCrypto.authBody(serverHash, Long.parseLong(target.serverId),
+                    NetEaseCrypto.GAME_VERSION, target.modInfo, Integer.parseInt(target.userId), remoteKey,
+                    target.launcherVersion, NetEaseCrypto.DEFAULT_CRC_SALT);
+            output.write(NetEaseCrypto.chachaPack(encrypt, (byte) 9, body));
+            output.flush();
+            byte[] response = readLeFrame(input);
+            NetEaseCrypto.chachaUnpack(decrypt, response);
+        }
+    }
+
+    private static void relay(InputStream input, OutputStream output, Socket client, Socket upstream) {
+        byte[] buffer = new byte[8192];
+        try {
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                output.write(buffer, 0, count);
+                output.flush();
+            }
+        } catch (IOException ignored) {
+        } finally {
+            try {
+                client.close();
+            } catch (IOException ignored) {
+            }
+            try {
+                upstream.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static byte[] buildHandshake(int protocol, String host, int port) {
+        PacketWriter writer = new PacketWriter();
+        writer.writeVarInt(0);
+        writer.writeVarInt(protocol);
+        writer.writeString(host);
+        writer.writeUnsignedShort(port);
+        writer.writeVarInt(2);
+        return writer.toByteArray();
+    }
+
+    private static byte[] buildLoginStart(String roleName) {
+        PacketWriter writer = new PacketWriter();
+        writer.writeVarInt(0);
+        writer.writeString(roleName);
+        return writer.toByteArray();
+    }
+
+    private static byte[] buildEncryptionResponse(byte[] secret, byte[] verifyToken) {
+        PacketWriter writer = new PacketWriter();
+        writer.writeVarInt(1);
+        writer.writeShortBytes(secret);
+        writer.writeShortBytes(verifyToken);
+        return writer.toByteArray();
+    }
+
+    private static void sendLoginDisconnect(OutputStream output, String message) {
+        try {
+            JsonObject text = new JsonObject();
+            text.addProperty("text", message);
+            PacketWriter writer = new PacketWriter();
+            writer.writeVarInt(0);
+            writer.writeString(text.toString());
+            writePacket(output, writer.toByteArray());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String safeMessage(Exception e) {
+        String message = e.getMessage();
+        if (message == null || message.isEmpty()) {
+            return e.getClass().getSimpleName();
+        }
+        return message.length() > 160 ? message.substring(0, 160) : message;
+    }
+
+    private static MinecraftPacket readPacket(InputStream input) throws IOException {
+        int length = readVarInt(input);
+        if (length < 0 || length > 2 * 1024 * 1024) {
+            throw new IOException("Invalid Minecraft packet length " + length);
+        }
+        byte[] data = new byte[length];
+        readExact(input, data);
+        if (length == 0) {
+            throw new IOException("Empty Minecraft packet");
+        }
+        PacketReader reader = new PacketReader(data);
+        int id = reader.readVarInt();
+        return new MinecraftPacket(id, data);
+    }
+
+    private static void writePacket(OutputStream output, byte[] data) throws IOException {
+        writeVarInt(output, data.length);
+        output.write(data);
+        output.flush();
+    }
+
+    private static int readVarInt(InputStream input) throws IOException {
+        int value = 0;
+        int position = 0;
+        while (position < 35) {
+            int current = input.read();
+            if (current < 0) {
+                throw new EOFException();
+            }
+            value |= (current & 0x7F) << position;
+            if ((current & 0x80) == 0) {
+                return value;
+            }
+            position += 7;
+        }
+        throw new IOException("VarInt is too big");
+    }
+
+    private static void writeVarInt(OutputStream output, int value) throws IOException {
+        while ((value & ~0x7F) != 0) {
+            output.write((value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        output.write(value);
+    }
+
+    private static void readExact(InputStream input, byte[] buffer) throws IOException {
+        int offset = 0;
+        while (offset < buffer.length) {
+            int count = input.read(buffer, offset, buffer.length - offset);
+            if (count < 0) {
+                throw new EOFException();
+            }
+            offset += count;
+        }
+    }
+
+    private static byte[] readLeFrame(InputStream input) throws IOException {
+        int low = input.read();
+        int high = input.read();
+        if (low < 0 || high < 0) {
+            throw new EOFException();
+        }
+        int length = low | (high << 8);
+        byte[] data = new byte[length];
+        readExact(input, data);
+        return data;
+    }
+
+    private static final class MinecraftPacket {
+        final int id;
+        final byte[] data;
+
+        MinecraftPacket(int id, byte[] data) {
+            this.id = id;
+            this.data = data;
+        }
+    }
+
+    private static final class PacketReader {
+        private final byte[] data;
+        private int index;
+
+        PacketReader(byte[] data) {
+            this.data = data;
+        }
+
+        int readVarInt() throws IOException {
+            int value = 0;
+            int position = 0;
+            while (position < 35) {
+                if (index >= data.length) {
+                    throw new EOFException();
+                }
+                int current = data[index++] & 0xFF;
+                value |= (current & 0x7F) << position;
+                if ((current & 0x80) == 0) {
+                    return value;
+                }
+                position += 7;
+            }
+            throw new IOException("VarInt is too big");
+        }
+
+        String readString() throws IOException {
+            int length = readVarInt();
+            if (length < 0 || length > 32767 || index + length > data.length) {
+                throw new IOException("Invalid Minecraft string length " + length);
+            }
+            String value = new String(data, index, length, StandardCharsets.UTF_8);
+            index += length;
+            return value;
+        }
+
+        int readUnsignedShort() throws IOException {
+            if (index + 2 > data.length) {
+                throw new EOFException();
+            }
+            int value = (data[index] & 0xFF) << 8 | (data[index + 1] & 0xFF);
+            index += 2;
+            return value;
+        }
+
+        byte[] readShortBytes() throws IOException {
+            int length = readUnsignedShort();
+            if (length > data.length - index) {
+                throw new EOFException();
+            }
+            byte[] value = Arrays.copyOfRange(data, index, index + length);
+            index += length;
+            return value;
+        }
+    }
+
+    private static final class PacketWriter {
+        private final ByteArrayOutputStream output = new ByteArrayOutputStream();
+
+        void writeVarInt(int value) {
+            while ((value & ~0x7F) != 0) {
+                output.write((value & 0x7F) | 0x80);
+                value >>>= 7;
+            }
+            output.write(value);
+        }
+
+        void writeString(String value) {
+            byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+            writeVarInt(bytes.length);
+            output.write(bytes, 0, bytes.length);
+        }
+
+        void writeUnsignedShort(int value) {
+            output.write((value >>> 8) & 0xFF);
+            output.write(value & 0xFF);
+        }
+
+        void writeShortBytes(byte[] value) {
+            writeUnsignedShort(value.length);
+            output.write(value, 0, value.length);
+        }
+
+        byte[] toByteArray() {
+            return output.toByteArray();
+        }
+    }
+}

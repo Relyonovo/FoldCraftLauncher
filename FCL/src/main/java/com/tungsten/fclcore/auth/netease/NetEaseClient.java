@@ -1,0 +1,524 @@
+package com.tungsten.fclcore.auth.netease;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Minimal X19 client for the account, server and role APIs needed by the 1.7.10 unboxed flow. */
+public final class NetEaseClient {
+
+    private static final String CORE = "https://x19obtcore.nie.netease.com:8443";
+    private static final String GATEWAY = "https://x19apigatewayobt.nie.netease.com";
+    private static final String MGB_SDK = "https://mgbsdk.matrix.netease.com";
+    private static final String PATCH_LIST = "https://x19.update.netease.com/pl/x19_java_patchlist";
+    private static final String AUTH_SERVERS = "https://x19.update.netease.com/authserver.list";
+    private static final String FALLBACK_LAUNCHER_VERSION = "1.15.37.26894";
+    private static final Pattern PATCH_KEY = Pattern.compile("\"([0-9][0-9.]*)\"\\s*:");
+    private static volatile String cachedLauncherVersion;
+
+    private NetEaseClient() {
+    }
+
+    public static final class Session {
+        public final String userId;
+        public final String token;
+        public final String accountName;
+        public final String launcherVersion;
+
+        public Session(String userId, String token, String accountName, String launcherVersion) {
+            this.userId = userId;
+            this.token = token;
+            this.accountName = accountName == null ? "" : accountName;
+            this.launcherVersion = launcherVersion;
+        }
+    }
+
+    public static final class Server {
+        public final String id;
+        public final String name;
+        public final String summary;
+        public final String online;
+
+        Server(String id, String name, String summary, String online) {
+            this.id = id;
+            this.name = name;
+            this.summary = summary;
+            this.online = online;
+        }
+
+        @Override
+        public String toString() {
+            if (online == null || online.isEmpty() || "0".equals(online)) {
+                return name;
+            }
+            return name + "  ·  " + online + " 人在线";
+        }
+    }
+
+    public static final class ServerInfo {
+        public final String name;
+        public final Set<String> versions;
+        public final String fallbackHost;
+        public final int fallbackPort;
+
+        ServerInfo(String name, Set<String> versions, String fallbackHost, int fallbackPort) {
+            this.name = name;
+            this.versions = versions;
+            this.fallbackHost = fallbackHost;
+            this.fallbackPort = fallbackPort;
+        }
+    }
+
+    public static final class Endpoint {
+        public final String host;
+        public final int port;
+
+        public Endpoint(String host, int port) {
+            this.host = host;
+            this.port = port;
+        }
+
+        @Override
+        public String toString() {
+            return host + ":" + port;
+        }
+    }
+
+    public static String latestLauncherVersion() {
+        String version = cachedLauncherVersion;
+        if (version != null) {
+            return version;
+        }
+        synchronized (NetEaseClient.class) {
+            if (cachedLauncherVersion != null) {
+                return cachedLauncherVersion;
+            }
+            try {
+                String text = new String(get(PATCH_LIST, "WPFLauncher/0.0.0.0"), StandardCharsets.UTF_8);
+                Matcher matcher = PATCH_KEY.matcher(text);
+                String latest = null;
+                while (matcher.find()) {
+                    latest = matcher.group(1);
+                }
+                if (latest != null) {
+                    cachedLauncherVersion = latest;
+                    return latest;
+                }
+            } catch (Exception ignored) {
+                // Fall back to the last known launcher version instead of making login impossible offline.
+            }
+            cachedLauncherVersion = FALLBACK_LAUNCHER_VERSION;
+            return cachedLauncherVersion;
+        }
+    }
+
+    public static Session loginWithSauth(String rawInput) throws IOException {
+        String launcherVersion = latestLauncherVersion();
+        JsonObject cookie = parseSauth(rawInput);
+        String loginChannel = string(cookie, "login_channel", "netease");
+        String appChannel = string(cookie, "app_channel", "netease");
+        if (!"netease".equals(loginChannel)) {
+            uniSauth(cookie, launcherVersion);
+        }
+
+        String inner = cookie.toString();
+        JsonObject loginRequest = new JsonObject();
+        loginRequest.addProperty("sauth_json", inner);
+        JsonObject loginResponse = postJson(CORE, "/login-otp", loginRequest.toString(), launcherVersion, null);
+        checkSuccess(loginResponse, "login-otp");
+        JsonObject otp = requireObject(loginResponse, "entity");
+        String aid = scalar(otp.get("aid"), "");
+        String otpToken = string(otp, "otp_token", "");
+        if (aid.isEmpty() || otpToken.isEmpty()) {
+            throw new IOException("网易登录响应缺少 aid/otp_token");
+        }
+
+        String udid = string(cookie, "udid", "");
+        JsonObject device = new JsonObject();
+        device.addProperty("os_name", "windows");
+        device.addProperty("os_ver", "Microsoft Windows 10");
+        device.addProperty("mac_addr", "");
+        device.addProperty("udid", udid);
+        device.addProperty("app_ver", launcherVersion);
+        device.addProperty("sdk_ver", "");
+        device.addProperty("network", "");
+        device.addProperty("disk", NetEaseCrypto.randomAscii(4).toUpperCase());
+        device.addProperty("is64bit", "1");
+        device.addProperty("launcher_type", "PC_java");
+        device.addProperty("pay_channel", appChannel);
+
+        JsonObject version = new JsonObject();
+        version.addProperty("version", launcherVersion);
+        version.addProperty("launcher_md5", "");
+        version.addProperty("updater_md5", "");
+        JsonObject auth = new JsonObject();
+        auth.addProperty("sa_data", device.toString());
+        auth.addProperty("sauth_json", inner);
+        auth.add("version", version);
+        auth.addProperty("aid", aid);
+        auth.addProperty("hasMessage", false);
+        auth.addProperty("hasGmail", false);
+        auth.addProperty("otp_token", otpToken);
+        auth.addProperty("lock_time", 0);
+        auth.addProperty("is_register", true);
+
+        byte[] encrypted = NetEaseCrypto.httpEncrypt(auth.toString().getBytes(StandardCharsets.UTF_8));
+        byte[] responseBytes = postBytes(CORE, "/authentication-otp", encrypted, launcherVersion, null, "application/octet-stream");
+        byte[] decrypted = NetEaseCrypto.httpDecrypt(responseBytes);
+        JsonObject authResponse = JsonParser.parseString(new String(decrypted, StandardCharsets.UTF_8)).getAsJsonObject();
+        checkSuccess(authResponse, "authentication-otp");
+        JsonObject user = requireObject(authResponse, "entity");
+        String userId = string(user, "entity_id", "");
+        String token = string(user, "token", "");
+        if (userId.isEmpty() || token.isEmpty()) {
+            throw new IOException("网易登录响应缺少 entity_id/token");
+        }
+        String account = string(user, "account", "");
+        Session session = new Session(userId, token, account, launcherVersion);
+        try {
+            interconnLoginStart(session);
+        } catch (Exception ignored) {
+            // The login-start notification is not required for a local proxy session.
+        }
+        return session;
+    }
+
+    private static void uniSauth(JsonObject cookie, String launcherVersion) throws IOException {
+        JsonObject body = cookie.deepCopy();
+        body.addProperty("client_login_sn", NetEaseCrypto.randomAscii(16));
+        JsonObject response = postJson(MGB_SDK, "/x19/sdk/uni_sauth", body.toString(), launcherVersion, null);
+        JsonElement code = response.get("code");
+        if (code == null || !"200".equals(scalar(code, ""))) {
+            String message = string(response, "msg", string(response, "status", "未知错误"));
+            throw new IOException("网易 SDK 登录失败：" + message);
+        }
+    }
+
+    public static List<Server> searchServers(Session session, String keyword) throws IOException {
+        JsonObject body = new JsonObject();
+        body.addProperty("is_has", false);
+        body.addProperty("is_sync", 0);
+        body.addProperty("item_type", 1);
+        body.addProperty("keyword", keyword);
+        body.addProperty("length", 24);
+        body.addProperty("master_type_id", "2");
+        body.addProperty("network_tag", false);
+        body.addProperty("offset", 0);
+        body.addProperty("order", 0);
+        body.addProperty("secondary_type_id", "");
+        body.addProperty("sort_type", 2);
+        body.addProperty("year", 0);
+        JsonObject response = postSigned(GATEWAY, "/item/query/search-by-keyword", body.toString(), session);
+        checkSuccess(response, "搜索服务器");
+        JsonArray entities = response.has("entities") && response.get("entities").isJsonArray()
+                ? response.getAsJsonArray("entities")
+                : new JsonArray();
+        List<Server> result = new ArrayList<>();
+        for (JsonElement element : entities) {
+            if (!element.isJsonObject()) {
+                continue;
+            }
+            JsonObject item = element.getAsJsonObject();
+            result.add(new Server(
+                    string(item, "entity_id", ""),
+                    string(item, "name", ""),
+                    string(item, "brief_summary", ""),
+                    scalar(item.get("online_count"), "")));
+        }
+        return result;
+    }
+
+    public static ServerInfo fetchServerInfo(Session session, String serverId) throws IOException {
+        JsonObject body = new JsonObject();
+        body.addProperty("item_id", serverId);
+        JsonObject response = postSigned(GATEWAY, "/item-details/get_v2", body.toString(), session);
+        checkSuccess(response, "查询服务器");
+        JsonObject entity = requireObject(response, "entity");
+        Set<String> versions = new HashSet<>();
+        JsonElement list = entity.get("mc_version_list");
+        if (list != null && list.isJsonArray()) {
+            for (JsonElement element : list.getAsJsonArray()) {
+                if (element.isJsonObject()) {
+                    String name = string(element.getAsJsonObject(), "name", "");
+                    if (!name.isEmpty()) {
+                        versions.add(name);
+                    }
+                }
+            }
+        }
+        return new ServerInfo(
+                string(entity, "name", ""),
+                versions,
+                string(entity, "server_address", ""),
+                intValue(entity.get("server_port"), 0));
+    }
+
+    public static List<String> fetchRoles(Session session, String serverId) throws IOException {
+        JsonObject body = new JsonObject();
+        body.addProperty("offset", 0);
+        body.addProperty("length", 10);
+        body.addProperty("user_id", session.userId);
+        body.addProperty("game_id", serverId);
+        body.addProperty("game_type", "2");
+        JsonObject response = postSigned(GATEWAY, "/game-character/query/user-game-characters", body.toString(), session);
+        checkSuccess(response, "查询角色");
+        return extractNames(response, "name");
+    }
+
+    public static Endpoint fetchServerAddress(Session session, String serverId) throws IOException {
+        JsonObject body = new JsonObject();
+        body.addProperty("item_id", serverId);
+        JsonObject response = postSigned(GATEWAY, "/item-address/get", body.toString(), session);
+        checkSuccess(response, "查询服务器地址");
+        JsonObject entity = requireObject(response, "entity");
+        String host = string(entity, "ip", "");
+        int port = intValue(entity.get("port"), 0);
+        if (host.isEmpty() || port <= 0) {
+            throw new IOException("服务器未返回可用地址");
+        }
+        return new Endpoint(host, port);
+    }
+
+    public static List<Endpoint> fetchAuthServers() throws IOException {
+        String text = new String(get(AUTH_SERVERS, "WPFLauncher/0.0.0.0"), StandardCharsets.UTF_8);
+        JsonArray array = JsonParser.parseString(text).getAsJsonArray();
+        List<Endpoint> result = new ArrayList<>();
+        for (JsonElement element : array) {
+            if (!element.isJsonObject()) {
+                continue;
+            }
+            JsonObject item = element.getAsJsonObject();
+            String host = string(item, "IP", string(item, "ip", ""));
+            int port = intValue(item.has("Port") ? item.get("Port") : item.get("port"), 0);
+            if (!host.isEmpty() && port > 0) {
+                result.add(new Endpoint(host, port));
+            }
+        }
+        Collections.shuffle(result);
+        return result;
+    }
+
+    private static List<String> extractNames(JsonObject response, String field) {
+        JsonArray entities = response.has("entities") && response.get("entities").isJsonArray()
+                ? response.getAsJsonArray("entities")
+                : new JsonArray();
+        List<String> result = new ArrayList<>();
+        for (JsonElement element : entities) {
+            if (element.isJsonObject()) {
+                String name = string(element.getAsJsonObject(), field, "");
+                if (!name.isEmpty()) {
+                    result.add(name);
+                }
+            }
+        }
+        return result;
+    }
+
+    public static void interconnLoginStart(Session session) throws IOException {
+        postSigned(CORE, "/interconn/web/game-play-v2/login-start", "{\"strict_mode\":true}", session);
+    }
+
+    public static void interconnGameStart(Session session, String serverId) throws IOException {
+        JsonObject body = new JsonObject();
+        body.addProperty("game_id", serverId);
+        body.addProperty("game_type", "2");
+        body.addProperty("strict_mode", true);
+        JsonArray itemList = new JsonArray();
+        itemList.add("10000");
+        body.add("item_list", itemList);
+        postSigned(CORE, "/interconn/web/game-play-v2/start", body.toString(), session);
+    }
+
+    private static JsonObject postSigned(String base, String path, String body, Session session) throws IOException {
+        Map<String, String> headers = new HashMap<>();
+        String[] token = NetEaseCrypto.dynamicTokenHeaders(path, body, session.userId, session.token);
+        headers.put("user-id", token[0]);
+        headers.put("user-token", token[1]);
+        return postJson(base, path, body, session.launcherVersion, headers);
+    }
+
+    private static JsonObject postJson(String base, String path, String body, String launcherVersion,
+                                       Map<String, String> extraHeaders) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        byte[] response = postBytes(base, path, bytes, launcherVersion, extraHeaders, "application/json");
+        return JsonParser.parseString(new String(response, StandardCharsets.UTF_8)).getAsJsonObject();
+    }
+
+    private static byte[] postBytes(String base, String path, byte[] body, String launcherVersion,
+                                    Map<String, String> extraHeaders, String contentType) throws IOException {
+        HttpURLConnection connection = open(base + path, launcherVersion, extraHeaders);
+        connection.setRequestMethod("POST");
+        connection.setDoOutput(true);
+        connection.setFixedLengthStreamingMode(body.length);
+        connection.setRequestProperty("Content-Type", contentType);
+        try (OutputStream output = connection.getOutputStream()) {
+            output.write(body);
+        }
+        return readResponse(connection, base + path);
+    }
+
+    private static byte[] get(String url, String launcherVersion) throws IOException {
+        HttpURLConnection connection = open(url, launcherVersion, null);
+        connection.setRequestMethod("GET");
+        return readResponse(connection, url);
+    }
+
+    private static HttpURLConnection open(String url, String launcherVersion, Map<String, String> headers)
+            throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setConnectTimeout(15000);
+        connection.setReadTimeout(30000);
+        connection.setRequestProperty("User-Agent", "WPFLauncher/" + launcherVersion);
+        if (headers != null) {
+            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                connection.setRequestProperty(entry.getKey(), entry.getValue());
+            }
+        }
+        return connection;
+    }
+
+    private static byte[] readResponse(HttpURLConnection connection, String url) throws IOException {
+        int code = connection.getResponseCode();
+        InputStream input = code >= 200 && code < 300 ? connection.getInputStream() : connection.getErrorStream();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        if (input != null) {
+            try (InputStream stream = input) {
+                byte[] buffer = new byte[8192];
+                int count;
+                while ((count = stream.read(buffer)) != -1) {
+                    bytes.write(buffer, 0, count);
+                }
+            }
+        }
+        connection.disconnect();
+        byte[] body = bytes.toByteArray();
+        if (code < 200 || code >= 300) {
+            String message = new String(body, StandardCharsets.UTF_8);
+            throw new IOException("网易接口请求失败（" + url + "），HTTP " + code
+                    + (message.isEmpty() ? "" : "：" + message));
+        }
+        return body;
+    }
+
+    private static void checkSuccess(JsonObject response, String action) throws IOException {
+        JsonElement code = response.get("code");
+        if (code != null && intValue(code, 0) != 0) {
+            String message = string(response, "message", "未知错误");
+            throw new IOException("网易接口返回错误（" + action + "）：" + message);
+        }
+    }
+
+    private static JsonObject requireObject(JsonObject parent, String name) throws IOException {
+        JsonElement element = parent.get(name);
+        if (element == null || !element.isJsonObject()) {
+            throw new IOException("网易接口响应缺少 " + name);
+        }
+        return element.getAsJsonObject();
+    }
+
+    private static JsonObject parseSauth(String rawInput) throws IOException {
+        String raw = rawInput == null ? "" : rawInput.trim();
+        if (raw.isEmpty()) {
+            throw new IOException("请粘贴 Sauth/Cookie 数据");
+        }
+        JsonElement parsed;
+        try {
+            parsed = JsonParser.parseString(raw);
+        } catch (Exception e) {
+            throw new IOException("Sauth/Cookie 不是合法 JSON", e);
+        }
+        JsonElement inner = parsed;
+        if (parsed.isJsonObject() && parsed.getAsJsonObject().has("sauth_json")) {
+            inner = parsed.getAsJsonObject().get("sauth_json");
+        }
+        for (int i = 0; i < 2 && inner != null && inner.isJsonPrimitive(); i++) {
+            String text = inner.getAsString();
+            if (!text.trim().startsWith("{") && !text.trim().startsWith("\"")) {
+                break;
+            }
+            inner = JsonParser.parseString(text);
+        }
+        if (inner == null || !inner.isJsonObject()) {
+            throw new IOException("Sauth/Cookie 中找不到 sauth_json");
+        }
+        JsonObject cookie = inner.getAsJsonObject();
+        if (string(cookie, "sdkuid", "").isEmpty() || string(cookie, "sessionid", "").isEmpty()) {
+            throw new IOException("Sauth/Cookie 缺少 sdkuid 或 sessionid");
+        }
+        addIfMissing(cookie, "gameid", "x19");
+        addIfMissing(cookie, "login_channel", "netease");
+        addIfMissing(cookie, "app_channel", "netease");
+        addIfMissing(cookie, "platform", "pc");
+        addIfMissing(cookie, "sdk_version", "4.2.0");
+        if (string(cookie, "udid", "").isEmpty()) {
+            cookie.addProperty("udid", NetEaseCrypto.randomAscii(16).toUpperCase());
+        }
+        if (string(cookie, "deviceid", "").isEmpty()) {
+            cookie.addProperty("deviceid", NetEaseCrypto.randomAscii(13) + "-d");
+        }
+        addIfMissing(cookie, "aim_info", "{\"aim\":\"127.0.0.1\",\"country\":\"CN\",\"tz\":\"+0800\",\"tzid\":\"\"}");
+        return cookie;
+    }
+
+    private static void addIfMissing(JsonObject object, String name, String value) {
+        if (!object.has(name) || object.get(name).isJsonNull()) {
+            object.addProperty(name, value);
+        }
+    }
+
+    private static String string(JsonObject object, String name, String fallback) {
+        JsonElement element = object.get(name);
+        if (element == null || element.isJsonNull()) {
+            return fallback;
+        }
+        try {
+            return element.getAsString();
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private static String scalar(JsonElement element, String fallback) {
+        if (element == null || element.isJsonNull()) {
+            return fallback;
+        }
+        try {
+            return element.getAsString();
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private static int intValue(JsonElement element, int fallback) {
+        if (element == null || element.isJsonNull()) {
+            return fallback;
+        }
+        try {
+            return element.getAsInt();
+        } catch (Exception e) {
+            try {
+                return Integer.parseInt(element.getAsString().trim());
+            } catch (Exception ignored) {
+                return fallback;
+            }
+        }
+    }
+}

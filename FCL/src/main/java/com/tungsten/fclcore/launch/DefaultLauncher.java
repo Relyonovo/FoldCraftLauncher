@@ -273,7 +273,10 @@ public class DefaultLauncher {
         if (argumentsFromAuthInfo != null && argumentsFromAuthInfo.getGame() != null && !argumentsFromAuthInfo.getGame().isEmpty())
             res.addAll(Arguments.parseArguments(argumentsFromAuthInfo.getGame(), configuration, features));
 
-        String address = options.getServerIp();
+        String address = authInfo.getServerIpOverride();
+        if (StringUtils.isBlank(address)) {
+            address = options.getServerIp();
+        }
         if (StringUtils.isNotBlank(address)) {
             try {
                 ServerAddress parsed = ServerAddress.parse(address);

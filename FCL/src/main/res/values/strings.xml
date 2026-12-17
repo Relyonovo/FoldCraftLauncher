@@ -82,6 +82,7 @@
     <string name="account_methods_yggdrasil">Mojang Account</string>
     <string name="account_methods_authlib_injector">External Account</string>
     <string name="account_methods_microsoft">Microsoft Account</string>
+    <string name="account_methods_netease">网易账号（脱盒）</string>
     <string name="account_failed">Account refresh failed</string>
     <string name="account_failed_expired">Credential has expired, you must delete your account and re-login.</string>
     <string name="account_failed_no_character">There are no characters linked to this account.</string>

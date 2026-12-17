@@ -18,7 +18,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * NetEase phone/e-mail (or Sauth) login, plus server and character picking for the
+ * NetEase SMS/password/Sauth login, plus server and character picking for the
  * Java 1.7.10 loopback proxy flow. The picked server and role are stored on the
  * resulting [NetEaseAccount].
  */
@@ -28,8 +28,8 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private val main = Handler(Looper.getMainLooper())
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
 
-    private var mode = Mode.PASSWORD
-    private var authMode = Mode.PASSWORD
+    private var mode = Mode.SMS
+    private var authMode = Mode.SMS
     private var session: NetEaseClient.Session? = null
     private var servers: List<NetEaseClient.Server> = emptyList()
     private var roles: List<String> = emptyList()
@@ -38,7 +38,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private var selectedEndpoint: NetEaseClient.Endpoint? = null
     private var busy = false
 
-    private enum class Mode { PASSWORD, SAUTH, SEARCH, ROLES }
+    private enum class Mode { SMS, PASSWORD, SAUTH, SEARCH, ROLES }
 
     private data class ServerSelection(
         val info: NetEaseClient.ServerInfo,
@@ -51,11 +51,12 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         setContentView(binding.root)
         setCancelable(true)
         binding.action.setOnClickListener { onAction() }
+        binding.sendCode.setOnClickListener { onSendCode() }
         binding.back.setOnClickListener { onBack() }
         binding.methodSwitch.setOnClickListener { onMethodSwitch() }
         binding.cancel.setOnClickListener { dismiss() }
         binding.list.setOnItemClickListener { _, _, position, _ -> onServerOrRole(position) }
-        showMode(Mode.PASSWORD)
+        showMode(Mode.SMS)
     }
 
     override fun dismiss() {
@@ -67,6 +68,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         mode = next
         binding.input.isEnabled = true
         binding.password.isEnabled = true
+        binding.sendCode.isEnabled = true
         binding.methodSwitch.isEnabled = true
         binding.action.isEnabled = true
         binding.action.visibility = View.VISIBLE
@@ -74,9 +76,29 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         binding.input.visibility = View.VISIBLE
         binding.back.visibility = View.GONE
         binding.password.visibility = View.GONE
+        binding.sendCode.visibility = View.GONE
         binding.methodSwitch.visibility = View.GONE
         binding.list.adapter = null
         when (next) {
+            Mode.SMS -> {
+                binding.title.text = "网易账号（1.7.10 脱盒）"
+                binding.status.text = "用手机号和短信验证码登录"
+                binding.input.hint = "手机号"
+                binding.input.inputType = InputType.TYPE_CLASS_TEXT
+                binding.input.minLines = 1
+                binding.input.maxLines = 1
+                binding.input.gravity = android.view.Gravity.CENTER_VERTICAL
+                binding.input.setText("")
+                binding.password.hint = "短信验证码"
+                binding.password.inputType = InputType.TYPE_CLASS_NUMBER
+                binding.password.setText("")
+                binding.password.visibility = View.VISIBLE
+                binding.sendCode.visibility = View.VISIBLE
+                binding.sendCode.text = "获取验证码"
+                binding.action.text = "登录"
+                binding.methodSwitch.visibility = View.VISIBLE
+                binding.methodSwitch.text = "改用账号密码"
+            }
             Mode.PASSWORD -> {
                 binding.title.text = "网易账号（1.7.10 脱盒）"
                 binding.status.text = "用网易手机号或邮箱密码登录"
@@ -86,6 +108,8 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 binding.input.maxLines = 1
                 binding.input.gravity = android.view.Gravity.CENTER_VERTICAL
                 binding.input.setText("")
+                binding.password.hint = "密码"
+                binding.password.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                 binding.password.setText("")
                 binding.password.visibility = View.VISIBLE
                 binding.action.text = "登录"
@@ -103,7 +127,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 binding.input.setText("")
                 binding.action.text = "登录"
                 binding.methodSwitch.visibility = View.VISIBLE
-                binding.methodSwitch.text = "改用账号密码"
+                binding.methodSwitch.text = "改用短信验证码"
             }
             Mode.SEARCH -> {
                 binding.title.text = if (session == null) "网易账号" else "网易服务器"
@@ -138,8 +162,9 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private fun onMethodSwitch() {
         if (busy) return
         when (mode) {
+            Mode.SMS -> showMode(Mode.PASSWORD)
             Mode.PASSWORD -> showMode(Mode.SAUTH)
-            Mode.SAUTH -> showMode(Mode.PASSWORD)
+            Mode.SAUTH -> showMode(Mode.SMS)
             else -> Unit
         }
     }
@@ -159,10 +184,46 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private fun onAction() {
         if (busy) return
         when (mode) {
+            Mode.SMS -> smsLogin()
             Mode.PASSWORD -> passwordLogin()
             Mode.SAUTH -> sauthLogin()
             Mode.SEARCH -> search()
             else -> Unit
+        }
+    }
+
+    private fun onSendCode() {
+        if (busy) return
+        val phone = binding.input.text?.toString().orEmpty().trim()
+        if (phone.isEmpty()) {
+            binding.status.text = "请输入手机号"
+            return
+        }
+        setBusy(true, "正在发送验证码…")
+        submit({ NetEaseClient.sendLoginSmsCode(phone) }) { _, error ->
+            setBusy(false)
+            if (error != null) {
+                binding.status.text = "发送验证码失败：" + errorText(error)
+            } else {
+                binding.status.text = "验证码已发送，请查收短信并填写"
+            }
+        }
+    }
+
+    private fun smsLogin() {
+        val phone = binding.input.text?.toString().orEmpty().trim()
+        val code = binding.password.text?.toString().orEmpty().trim()
+        if (phone.isEmpty()) {
+            binding.status.text = "请输入手机号"
+            return
+        }
+        if (code.isEmpty()) {
+            binding.status.text = "请输入短信验证码"
+            return
+        }
+        setBusy(true, "正在登录网易账号…")
+        submit({ NetEaseClient.loginWithPhoneSms(phone, code) }) { result, error ->
+            handleAuthResult(result, error, Mode.SMS)
         }
     }
 
@@ -300,6 +361,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         binding.back.isEnabled = !value
         binding.input.isEnabled = !value
         binding.password.isEnabled = !value
+        binding.sendCode.isEnabled = !value
         binding.methodSwitch.isEnabled = !value
         if (status != null) {
             binding.status.text = status

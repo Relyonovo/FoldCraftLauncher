@@ -237,6 +237,38 @@ public final class NetEaseClient {
         JsonObject user = isPhoneNumber(username)
                 ? loginByPhonePassword(device, normalizePhone(username), password)
                 : loginByEmailPassword(device, username, password);
+        return completeMpayLogin(user, device);
+    }
+
+    /** Requests a login SMS for the given mainland China mobile number. */
+    public static void sendLoginSmsCode(String phone) throws IOException {
+        String normalized = requirePhone(phone);
+        MpayDevice device = getMpayDevice();
+        Map<String, String> form = mpayBaseParams(false);
+        form.put("device_id", device.id);
+        form.put("mobile", normalized);
+        postForm(SERVICE + "/mpay/api/users/login/mobile/get_sms", form);
+    }
+
+    /** Phone number + SMS code login. */
+    public static Session loginWithPhoneSms(String phone, String code) throws IOException {
+        String normalized = requirePhone(phone);
+        if (code == null || code.trim().isEmpty()) {
+            throw new IOException("请输入短信验证码");
+        }
+        MpayDevice device = getMpayDevice();
+        Map<String, String> form = mpayBaseParams(false);
+        form.put("device_id", device.id);
+        form.put("mobile", normalized);
+        form.put("smscode", code.trim());
+        form.put("up_content", "");
+        JsonObject verifyRoot = parseObject(postForm(
+                SERVICE + "/mpay/api/users/login/mobile/verify_sms", form));
+        JsonObject user = finishPhoneLogin(device, normalized, extractTicket(verifyRoot));
+        return completeMpayLogin(user, device);
+    }
+
+    private static Session completeMpayLogin(JsonObject user, MpayDevice device) throws IOException {
         String userId = string(user, "id", "");
         String userToken = string(user, "token", "");
         if (userId.isEmpty() || userToken.isEmpty()) {
@@ -330,22 +362,28 @@ public final class NetEaseClient {
         if (verifyRoot.has("user") && verifyRoot.get("user").isJsonObject()) {
             return requireUser(verifyRoot);
         }
-        JsonElement directTicket = verifyRoot.get("ticket");
-        String ticket = directTicket == null ? "" : scalar(directTicket, "");
-        if (ticket.isEmpty() && verifyRoot.has("entity") && verifyRoot.get("entity").isJsonObject()) {
-            ticket = string(verifyRoot.getAsJsonObject("entity"), "ticket", "");
-        }
-        if (ticket.isEmpty()) {
-            throw new IOException("网易手机号登录响应缺少 ticket");
-        }
+        return finishPhoneLogin(device, phone, extractTicket(verifyRoot));
+    }
 
+    private static JsonObject finishPhoneLogin(MpayDevice device, String phone, String ticket) throws IOException {
         Map<String, String> finish = mpayBaseParams(false);
         finish.put("device_id", device.id);
         finish.put("opt_fields", OPT_FIELDS);
         finish.put("ticket", ticket);
         JsonObject finishRoot = parseObject(postForm(
-                SERVICE + "/mpay/api/users/login/mobile/finish?un=" + encodedPhone, finish));
+                SERVICE + "/mpay/api/users/login/mobile/finish?un=" + urlEncode(base64(phone)), finish));
         return requireUser(finishRoot);
+    }
+
+    private static String extractTicket(JsonObject root) throws IOException {
+        String ticket = string(root, "ticket", "");
+        if (ticket.isEmpty() && root.has("entity") && root.get("entity").isJsonObject()) {
+            ticket = string(root.getAsJsonObject("entity"), "ticket", "");
+        }
+        if (ticket.isEmpty()) {
+            throw new IOException("网易手机号登录响应缺少 ticket");
+        }
+        return ticket;
     }
 
     private static JsonObject requireUser(JsonObject root) throws IOException {
@@ -385,6 +423,14 @@ public final class NetEaseClient {
         params.put("game_id", MPAY_PROJECT);
         params.put("gv", latestLauncherVersion());
         return params;
+    }
+
+    private static String requirePhone(String value) throws IOException {
+        String normalized = normalizePhone(value);
+        if (!normalized.matches("1\\d{10}")) {
+            throw new IOException("请输入正确的手机号");
+        }
+        return normalized;
     }
 
     private static boolean isPhoneNumber(String value) {

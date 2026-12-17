@@ -38,7 +38,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private var selectedEndpoint: NetEaseClient.Endpoint? = null
     private var busy = false
 
-    private enum class Mode { SMS, PASSWORD, SAUTH, SEARCH, ROLES }
+    private enum class Mode { SMS, PASSWORD, SAUTH, SEARCH, ROLES, CREATE_ROLE }
 
     private data class ServerSelection(
         val info: NetEaseClient.ServerInfo,
@@ -145,12 +145,24 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
             }
             Mode.ROLES -> {
                 binding.title.text = selectedInfo?.name ?: selectedServer?.name ?: "选择角色"
-                binding.status.text = "选择要进入服务器的角色"
+                binding.status.text = "选择要进入服务器的角色，或新建角色"
                 binding.input.visibility = View.GONE
                 binding.action.visibility = View.GONE
                 binding.back.visibility = View.VISIBLE
                 binding.list.visibility = View.VISIBLE
-                setList(roles)
+                setList(listOf("＋ 新建角色") + roles)
+            }
+            Mode.CREATE_ROLE -> {
+                binding.title.text = selectedInfo?.name ?: selectedServer?.name ?: "创建角色"
+                binding.status.text = "输入角色名（1-16 个字符）"
+                binding.input.hint = "角色名"
+                binding.input.inputType = InputType.TYPE_CLASS_TEXT
+                binding.input.minLines = 1
+                binding.input.maxLines = 1
+                binding.input.gravity = android.view.Gravity.CENTER_VERTICAL
+                binding.input.setText("")
+                binding.action.text = "创建"
+                binding.back.visibility = View.VISIBLE
             }
         }
     }
@@ -172,6 +184,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private fun onBack() {
         if (busy) return
         when (mode) {
+            Mode.CREATE_ROLE -> showMode(Mode.ROLES)
             Mode.ROLES -> showMode(Mode.SEARCH)
             Mode.SEARCH -> {
                 session = null
@@ -188,6 +201,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
             Mode.PASSWORD -> passwordLogin()
             Mode.SAUTH -> sauthLogin()
             Mode.SEARCH -> search()
+            Mode.CREATE_ROLE -> createRole()
             else -> Unit
         }
     }
@@ -224,6 +238,33 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         setBusy(true, "正在登录网易账号…")
         submit({ NetEaseClient.loginWithPhoneSms(phone, code) }) { result, error ->
             handleAuthResult(result, error, Mode.SMS)
+        }
+    }
+
+    private fun createRole() {
+        val current = session ?: return
+        val server = selectedServer ?: return
+        val name = binding.input.text?.toString().orEmpty().trim()
+        if (name.isEmpty()) {
+            binding.status.text = "请输入角色名"
+            return
+        }
+        if (name.length > 16) {
+            binding.status.text = "角色名不能超过 16 个字符"
+            return
+        }
+        setBusy(true, "正在创建角色…")
+        submit({ NetEaseClient.createRole(current, server.id, name) }) { _, error ->
+            setBusy(false)
+            if (error != null) {
+                binding.status.text = "创建角色失败：" + errorText(error)
+            } else {
+                if (!roles.contains(name)) {
+                    roles = roles + name
+                }
+                showMode(Mode.ROLES)
+                binding.status.text = "角色已创建，请选择该角色"
+            }
         }
     }
 
@@ -324,18 +365,25 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                     setBusy(false)
                     if (error2 != null || result2 == null) {
                         binding.status.text = "无法进入：" + errorText(error2)
-                    } else if (result2.roles.isEmpty()) {
-                        binding.status.text = "该服务器没有角色，请先在网易客户端创建角色"
                     } else {
                         selectedInfo = result2.info
                         selectedEndpoint = result2.endpoint
                         roles = result2.roles
-                        showMode(Mode.ROLES)
+                        if (roles.isEmpty()) {
+                            showMode(Mode.CREATE_ROLE)
+                            binding.status.text = "该服务器还没有角色，请输入角色名创建"
+                        } else {
+                            showMode(Mode.ROLES)
+                        }
                     }
                 }
             }
             Mode.ROLES -> {
-                val role = roles.getOrNull(position) ?: return
+                if (position == 0) {
+                    showMode(Mode.CREATE_ROLE)
+                    return
+                }
+                val role = roles.getOrNull(position - 1) ?: return
                 val current = session ?: return
                 val server = selectedServer ?: return
                 val info = selectedInfo ?: return

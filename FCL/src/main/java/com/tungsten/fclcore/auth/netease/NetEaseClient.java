@@ -583,6 +583,25 @@ public final class NetEaseClient {
         return extractNames(response, "name");
     }
 
+    public static void createRole(Session session, String serverId, String name) throws IOException {
+        String roleName = name == null ? "" : name.trim();
+        if (roleName.isEmpty()) {
+            throw new IOException("请输入角色名");
+        }
+        if (roleName.length() > 16) {
+            throw new IOException("角色名不能超过 16 个字符");
+        }
+        JsonObject body = new JsonObject();
+        body.addProperty("entity_id", "0");
+        body.addProperty("game_id", serverId);
+        body.addProperty("game_type", 2);
+        body.addProperty("user_id", session.userId);
+        body.addProperty("name", roleName);
+        body.addProperty("create_time", 555555);
+        JsonObject response = postSigned(GATEWAY, "/game-character", body.toString(), session);
+        checkSuccess(response, "创建角色");
+    }
+
     public static Endpoint fetchServerAddress(Session session, String serverId) throws IOException {
         JsonObject body = new JsonObject();
         body.addProperty("item_id", serverId);

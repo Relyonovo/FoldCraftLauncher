@@ -27,9 +27,9 @@ import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Loopback Minecraft 1.7.10 proxy. The client sees a normal offline server on 127.0.0.1; the
- * upstream connection performs NetEase's 1.7.10 Yggdrasil handshake and AES encryption for the
- * client. The game itself only needs a vanilla 1.7.10 installation from FCL.
+ * Loopback Minecraft 1.8.9 proxy (1.7.10 is also kept for older instances). The client sees a normal
+ * offline server on 127.0.0.1; the upstream connection performs NetEase's Yggdrasil handshake and
+ * AES encryption for the client. The game itself only needs a vanilla 1.8.9 installation from FCL.
  */
 public final class NetEaseProxy {
 
@@ -155,8 +155,13 @@ public final class NetEaseProxy {
             handshakeReader.readString();
             handshakeReader.readUnsignedShort();
             int nextState = handshakeReader.readVarInt();
-            if (protocol != 5) {
-                sendLoginDisconnect(clientOut, "网易脱盒目前只支持 Java 1.7.10");
+            final String gameVersion;
+            if (protocol == 5) {
+                gameVersion = "1.7.10";
+            } else if (protocol == 47) {
+                gameVersion = "1.8.9";
+            } else {
+                sendLoginDisconnect(clientOut, "网易脱盒目前支持 Java 1.8.9（及 1.7.10）");
                 return;
             }
             if (nextState != 2) {
@@ -189,8 +194,8 @@ public final class NetEaseProxy {
             PacketReader encryption = new PacketReader(first.data);
             encryption.readVarInt();
             String serverId = encryption.readString();
-            byte[] publicKey = encryption.readShortBytes();
-            byte[] verifyToken = encryption.readShortBytes();
+            byte[] publicKey = protocol == 5 ? encryption.readShortBytes() : encryption.readByteArray();
+            byte[] verifyToken = protocol == 5 ? encryption.readShortBytes() : encryption.readByteArray();
             byte[] secretKey = new byte[16];
             RANDOM.nextBytes(secretKey);
             String serverHash = NetEaseCrypto.minecraftServerHash(serverId, secretKey, publicKey);
@@ -202,14 +207,14 @@ public final class NetEaseProxy {
             } catch (Exception e) {
                 Logging.LOG.log(Level.WARNING, "NetEase interconn game-start failed", e);
             }
-            authenticate(target, serverHash);
+            authenticate(target, serverHash, gameVersion);
 
             Cipher rsa = Cipher.getInstance("RSA/ECB/PKCS1Padding");
             rsa.init(Cipher.ENCRYPT_MODE, KeyFactory.getInstance("RSA")
                     .generatePublic(new X509EncodedKeySpec(publicKey)));
             byte[] encryptedSecret = rsa.doFinal(secretKey);
             byte[] encryptedVerifyToken = rsa.doFinal(verifyToken);
-            writePacket(upstreamOut, buildEncryptionResponse(encryptedSecret, encryptedVerifyToken));
+            writePacket(upstreamOut, buildEncryptionResponse(protocol, encryptedSecret, encryptedVerifyToken));
 
             Cipher decrypt = Cipher.getInstance("AES/CFB8/NoPadding");
             decrypt.init(Cipher.DECRYPT_MODE, new SecretKeySpec(secretKey, "AES"), new IvParameterSpec(secretKey));
@@ -218,15 +223,9 @@ public final class NetEaseProxy {
             InputStream encryptedIn = new CipherInputStream(upstreamIn, decrypt);
             OutputStream encryptedOut = new CipherOutputStream(upstreamOut, encrypt);
 
-            MinecraftPacket success = readPacket(encryptedIn);
-            if (success.id == 0x00) {
-                writePacket(clientOut, success.data);
-                return;
-            }
-            if (success.id != 0x02) {
-                throw new IOException("Unexpected Minecraft login packet 0x" + Integer.toHexString(success.id));
-            }
-            writePacket(clientOut, success.data);
+            // The client never sees the EncryptionRequest. From here on the upstream stream carries
+            // 1.8.9's SetCompression/LoginSuccess and play traffic; relay it without parsing so compression
+            // stays negotiated between the client and the server.
             client.setSoTimeout(0);
             upstream.setSoTimeout(0);
 
@@ -269,7 +268,7 @@ public final class NetEaseProxy {
         }
     }
 
-    private void authenticate(Target target, String serverHash) throws IOException {
+    private void authenticate(Target target, String serverHash, String gameVersion) throws IOException {
         List<NetEaseClient.Endpoint> servers = NetEaseClient.fetchAuthServers();
         if (servers.isEmpty()) {
             throw new IOException("未找到网易认证服务器");
@@ -277,7 +276,7 @@ public final class NetEaseProxy {
         Exception last = null;
         for (NetEaseClient.Endpoint server : servers) {
             try {
-                authenticateOnce(target, serverHash, server);
+                authenticateOnce(target, serverHash, server, gameVersion);
                 return;
             } catch (Exception e) {
                 last = e;
@@ -286,7 +285,8 @@ public final class NetEaseProxy {
         throw new IOException("网易进服认证失败", last);
     }
 
-    private void authenticateOnce(Target target, String serverHash, NetEaseClient.Endpoint server) throws IOException {
+    private void authenticateOnce(Target target, String serverHash, NetEaseClient.Endpoint server,
+                                 String gameVersion) throws IOException {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(server.host, server.port), 10000);
             socket.setSoTimeout(30000);
@@ -299,7 +299,7 @@ public final class NetEaseProxy {
             }
             byte[] remoteKey = Arrays.copyOf(context, 16);
             output.write(NetEaseCrypto.authHandshake(
-                    Integer.parseInt(target.userId), target.token, context, NetEaseCrypto.GAME_VERSION,
+                    Integer.parseInt(target.userId), target.token, context, gameVersion,
                     target.launcherVersion, NetEaseCrypto.DEFAULT_CRC_SALT));
             output.flush();
             byte[] status = readLeFrame(input);
@@ -310,7 +310,7 @@ public final class NetEaseProxy {
             NetEaseCrypto.ChaChaCipher encrypt = NetEaseCrypto.authCipher(target.token, remoteKey, true);
             NetEaseCrypto.ChaChaCipher decrypt = NetEaseCrypto.authCipher(target.token, remoteKey, false);
             byte[] body = NetEaseCrypto.authBody(serverHash, Long.parseLong(target.serverId),
-                    NetEaseCrypto.GAME_VERSION, target.modInfo, Integer.parseInt(target.userId), remoteKey,
+                    gameVersion, target.modInfo, Integer.parseInt(target.userId), remoteKey,
                     target.launcherVersion, NetEaseCrypto.DEFAULT_CRC_SALT);
             output.write(NetEaseCrypto.chachaPack(encrypt, (byte) 9, body));
             output.flush();
@@ -357,11 +357,16 @@ public final class NetEaseProxy {
         return writer.toByteArray();
     }
 
-    private static byte[] buildEncryptionResponse(byte[] secret, byte[] verifyToken) {
+    private static byte[] buildEncryptionResponse(int protocol, byte[] secret, byte[] verifyToken) {
         PacketWriter writer = new PacketWriter();
         writer.writeVarInt(1);
-        writer.writeShortBytes(secret);
-        writer.writeShortBytes(verifyToken);
+        if (protocol == 5) {
+            writer.writeShortBytes(secret);
+            writer.writeShortBytes(verifyToken);
+        } else {
+            writer.writeByteArray(secret);
+            writer.writeByteArray(verifyToken);
+        }
         return writer.toByteArray();
     }
 
@@ -517,6 +522,16 @@ public final class NetEaseProxy {
             index += length;
             return value;
         }
+
+        byte[] readByteArray() throws IOException {
+            int length = readVarInt();
+            if (length < 0 || length > data.length - index) {
+                throw new EOFException();
+            }
+            byte[] value = Arrays.copyOfRange(data, index, index + length);
+            index += length;
+            return value;
+        }
     }
 
     private static final class PacketWriter {
@@ -543,6 +558,11 @@ public final class NetEaseProxy {
 
         void writeShortBytes(byte[] value) {
             writeUnsignedShort(value.length);
+            output.write(value, 0, value.length);
+        }
+
+        void writeByteArray(byte[] value) {
+            writeVarInt(value.length);
             output.write(value, 0, value.length);
         }
 

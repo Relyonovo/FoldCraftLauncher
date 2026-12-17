@@ -11,7 +11,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center"
-        android:text="网易账号（1.7.10 脱盒）"
+        android:text="网易账号（1.8.9 脱盒）"
         android:textSize="16sp"
         app:use_theme_color="true" />
 

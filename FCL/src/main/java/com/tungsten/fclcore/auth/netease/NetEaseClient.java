@@ -28,7 +28,7 @@ import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Minimal X19 client for the account, server and role APIs needed by the 1.7.10 unboxed flow. */
+/** Minimal X19 client for the account, server and role APIs needed by the 1.8.9 unboxed flow. */
 public final class NetEaseClient {
 
     private static final String CORE = "https://x19obtcore.nie.netease.com:8443";

@@ -12,7 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
-/** An X19 account bound to one server and one character for the Java 1.7.10 proxy flow. */
+/** An X19 account bound to one server and one character for the Java 1.8.9 proxy flow. */
 public final class NetEaseAccount extends Account {
 
     private final NetEaseClient.Session session;

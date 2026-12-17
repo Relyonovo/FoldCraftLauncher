@@ -19,7 +19,7 @@ import java.util.concurrent.Executors
 
 /**
  * NetEase SMS/password/Sauth login, plus server and character picking for the
- * Java 1.7.10 loopback proxy flow. The picked server and role are stored on the
+ * Java 1.8.9 loopback proxy flow. The picked server and role are stored on the
  * resulting [NetEaseAccount].
  */
 class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
@@ -81,7 +81,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         binding.list.adapter = null
         when (next) {
             Mode.SMS -> {
-                binding.title.text = "网易账号（1.7.10 脱盒）"
+                binding.title.text = "网易账号（1.8.9 脱盒）"
                 binding.status.text = "用手机号和短信验证码登录"
                 binding.input.hint = "手机号"
                 binding.input.inputType = InputType.TYPE_CLASS_TEXT
@@ -100,7 +100,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 binding.methodSwitch.text = "改用账号密码"
             }
             Mode.PASSWORD -> {
-                binding.title.text = "网易账号（1.7.10 脱盒）"
+                binding.title.text = "网易账号（1.8.9 脱盒）"
                 binding.status.text = "用网易手机号或邮箱密码登录"
                 binding.input.hint = "网易手机号 / 邮箱"
                 binding.input.inputType = InputType.TYPE_CLASS_TEXT
@@ -117,7 +117,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 binding.methodSwitch.text = "改用 Sauth/Cookie"
             }
             Mode.SAUTH -> {
-                binding.title.text = "网易账号（1.7.10 脱盒）"
+                binding.title.text = "网易账号（1.8.9 脱盒）"
                 binding.status.text = "粘贴 Sauth/Cookie 登录"
                 binding.input.hint = "粘贴 Sauth / Cookie（整段 JSON 也可以）"
                 binding.input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -131,7 +131,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
             }
             Mode.SEARCH -> {
                 binding.title.text = if (session == null) "网易账号" else "网易服务器"
-                binding.status.text = "搜索要进入的 1.7.10 服务器"
+                binding.status.text = "搜索要进入的 1.8.9 服务器"
                 binding.input.hint = "输入服务器名称"
                 binding.input.inputType = InputType.TYPE_CLASS_TEXT
                 binding.input.minLines = 1
@@ -306,8 +306,8 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 setBusy(true, "正在检查服务器版本和角色…")
                 submit({
                     val info = NetEaseClient.fetchServerInfo(current, server.id)
-                    if (info.versions.none { it.trim() == "1.7.10" }) {
-                        throw IllegalStateException("该服务器不支持 Java 1.7.10（支持：" + info.versions.joinToString(", ") + "）")
+                    if (info.versions.none { it.trim() == "1.8.9" }) {
+                        throw IllegalStateException("该服务器不支持 Java 1.8.9（支持：" + info.versions.joinToString(", ") + "）")
                     }
                     val roleList = NetEaseClient.fetchRoles(current, server.id)
                     val endpoint = try {

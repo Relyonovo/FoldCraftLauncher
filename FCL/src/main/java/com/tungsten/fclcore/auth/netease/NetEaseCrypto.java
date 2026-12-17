@@ -24,7 +24,6 @@ import javax.crypto.spec.SecretKeySpec;
 /** NetEase X19 login, request-signing and Yggdrasil authentication primitives. */
 public final class NetEaseCrypto {
 
-    public static final String GAME_VERSION = "1.7.10";
     public static final String CHANNEL = "netease";
     public static final String DEFAULT_CRC_SALT = "2AFA3B6116260DE4300577E013EAC757";
 
@@ -247,15 +246,21 @@ public final class NetEaseCrypto {
         return message.toByteArray();
     }
 
-    /** Builds the join-server payload for 1.7.10. */
+    /** Builds the join-server payload for a supported Java edition version. */
     public static byte[] authBody(String serverId, long gameId, String gameVersion, String modInfo,
                                   int userId, byte[] loginSeed, String launcherVersion, String crcSalt) {
-        if (!GAME_VERSION.equals(gameVersion)) {
-            throw new IllegalArgumentException("Only Minecraft 1.7.10 is supported");
-        }
         int timestamp = (int) (System.currentTimeMillis() / 1000L);
-        String bootstrapMd5 = "A895FE657915D58F55919CEACD30209D";
-        String datMd5 = "538D33D5F35EF01736EDA30F94C61DF6";
+        final String bootstrapMd5;
+        final String datMd5;
+        if ("1.7.10".equals(gameVersion)) {
+            bootstrapMd5 = "A895FE657915D58F55919CEACD30209D";
+            datMd5 = "538D33D5F35EF01736EDA30F94C61DF6";
+        } else if ("1.8.9".equals(gameVersion)) {
+            bootstrapMd5 = "A895FE657915D58F55919CEACD30209D";
+            datMd5 = "0CF2074AA7D4B543E35A3D6BB57AF861";
+        } else {
+            throw new IllegalArgumentException("Unsupported Minecraft Java edition version: " + gameVersion);
+        }
         String prcCheck = "[]";
         byte[] hash = sha256(concat(
                 (launcherVersion + gameVersion + timestamp + crcSalt + modInfo + bootstrapMd5 + datMd5 + prcCheck)

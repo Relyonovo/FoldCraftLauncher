@@ -11,14 +11,20 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -30,9 +36,14 @@ public final class NetEaseClient {
     private static final String MGB_SDK = "https://mgbsdk.matrix.netease.com";
     private static final String PATCH_LIST = "https://x19.update.netease.com/pl/x19_java_patchlist";
     private static final String AUTH_SERVERS = "https://x19.update.netease.com/authserver.list";
+    private static final String SERVICE = "https://service.mkey.163.com";
+    private static final String MPAY_PROJECT = "aecfrxodyqaaaajp-g-x19";
+    private static final String OPT_FIELDS = "nickname,avatar,realname_status,mobile_bind_status,mask_related_mobile,related_login_status";
     private static final String FALLBACK_LAUNCHER_VERSION = "1.15.37.26894";
     private static final Pattern PATCH_KEY = Pattern.compile("\"([0-9][0-9.]*)\"\\s*:");
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static volatile String cachedLauncherVersion;
+    private static volatile MpayDevice cachedMpayDevice;
 
     private NetEaseClient() {
     }
@@ -48,6 +59,18 @@ public final class NetEaseClient {
             this.token = token;
             this.accountName = accountName == null ? "" : accountName;
             this.launcherVersion = launcherVersion;
+        }
+    }
+
+    public static final class MpayDevice {
+        public final String id;
+        public final String uniqueId;
+        public final String key;
+
+        MpayDevice(String id, String uniqueId, String key) {
+            this.id = id;
+            this.uniqueId = uniqueId;
+            this.key = key;
         }
     }
 
@@ -199,6 +222,237 @@ public final class NetEaseClient {
             // The login-start notification is not required for a local proxy session.
         }
         return session;
+    }
+
+    /** Logs in with a NetEase phone number or e-mail and password, then runs the normal X19 login. */
+    public static Session loginWithCredentials(String account, String password) throws IOException {
+        String username = account == null ? "" : account.trim();
+        if (username.isEmpty()) {
+            throw new IOException("请输入网易手机号或邮箱");
+        }
+        if (password == null || password.isEmpty()) {
+            throw new IOException("请输入密码");
+        }
+        MpayDevice device = getMpayDevice();
+        JsonObject user = isPhoneNumber(username)
+                ? loginByPhonePassword(device, normalizePhone(username), password)
+                : loginByEmailPassword(device, username, password);
+        String userId = string(user, "id", "");
+        String userToken = string(user, "token", "");
+        if (userId.isEmpty() || userToken.isEmpty()) {
+            throw new IOException("网易登录响应缺少用户信息");
+        }
+
+        JsonObject cookie = new JsonObject();
+        cookie.addProperty("aim_info", "{\"aim\":\"127.0.0.1\",\"country\":\"CN\",\"tz\":\"+0800\",\"tzid\":\"\"}");
+        cookie.addProperty("realname", "{\"realname_type\":2}");
+        cookie.addProperty("gameid", "x19");
+        cookie.addProperty("app_channel", "netease");
+        cookie.addProperty("login_channel", "netease");
+        cookie.addProperty("platform", "pc");
+        cookie.addProperty("sdk_version", "4.2.0");
+        cookie.addProperty("sdkuid", userId);
+        cookie.addProperty("sessionid", userToken);
+        cookie.addProperty("timestamp", "null");
+        cookie.addProperty("userid", "null");
+        cookie.addProperty("udid", NetEaseCrypto.randomAscii(16));
+        cookie.addProperty("deviceid", device.id);
+        cookie.addProperty("client_login_sn", NetEaseCrypto.randomAscii(16));
+        return loginWithSauth(cookie.toString());
+    }
+
+    private static MpayDevice getMpayDevice() throws IOException {
+        MpayDevice existing = cachedMpayDevice;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (NetEaseClient.class) {
+            if (cachedMpayDevice != null) {
+                return cachedMpayDevice;
+            }
+            String uniqueId = UUID.randomUUID().toString().replace("-", "");
+            Map<String, String> form = mpayBaseParams(false);
+            form.put("unique_id", uniqueId);
+            form.put("brand", "Microsoft");
+            form.put("device_model", "pc_mode");
+            form.put("device_name", "PC-" + NetEaseCrypto.randomAscii(12));
+            form.put("device_type", "Computer");
+            form.put("init_urs_device", "0");
+            form.put("mac", randomMac());
+            form.put("resolution", "1920x1080");
+            form.put("system_name", "windows");
+            form.put("system_version", "10.0.22621");
+            JsonObject root = parseObject(postForm(SERVICE + "/mpay/games/" + MPAY_PROJECT + "/devices", form));
+            JsonElement element = root.get("device");
+            if (element == null || !element.isJsonObject()) {
+                throw new IOException("网易设备注册响应缺少 device");
+            }
+            JsonObject device = element.getAsJsonObject();
+            String id = string(device, "id", "");
+            String key = string(device, "key", "");
+            if (id.isEmpty() || key.isEmpty()) {
+                throw new IOException("网易设备注册响应缺少 id/key");
+            }
+            cachedMpayDevice = new MpayDevice(id, uniqueId, key);
+            return cachedMpayDevice;
+        }
+    }
+
+    private static JsonObject loginByEmailPassword(MpayDevice device, String email, String password) throws IOException {
+        JsonObject parameters = new JsonObject();
+        parameters.addProperty("password", NetEaseCrypto.md5Hex(password));
+        parameters.addProperty("unique_id", device.uniqueId);
+        parameters.addProperty("username", email);
+        Map<String, String> form = mpayBaseParams(false);
+        form.put("opt_fields", OPT_FIELDS);
+        form.put("params", NetEaseCrypto.aesEcbPkcs5Hex(parameters.toString(), device.key));
+        form.put("un", base64(email));
+        JsonObject root = parseObject(postForm(
+                SERVICE + "/mpay/games/" + MPAY_PROJECT + "/devices/" + device.id + "/users", form));
+        return requireUser(root);
+    }
+
+    private static JsonObject loginByPhonePassword(MpayDevice device, String phone, String password) throws IOException {
+        String encodedPhone = urlEncode(base64(phone));
+        Map<String, String> form = mpayBaseParams(true);
+        form.put("device_id", device.id);
+        form.put("login_for", "1");
+        form.put("mobile", phone);
+        form.put("opt_fields", OPT_FIELDS);
+        form.put("password", NetEaseCrypto.md5Hex(password));
+        form.put("up_content", "");
+        long now = System.currentTimeMillis();
+        form.put("transid", device.uniqueId + "_" + now + "_100022997");
+        form.put("uni_transaction_id", device.uniqueId + "_" + now + "_100023001");
+        form.put("urs_udid", device.uniqueId);
+        JsonObject verifyRoot = parseObject(postForm(
+                SERVICE + "/mpay/api/users/login/mobile/verify_pwd?un=" + encodedPhone, form));
+        if (verifyRoot.has("user") && verifyRoot.get("user").isJsonObject()) {
+            return requireUser(verifyRoot);
+        }
+        JsonElement directTicket = verifyRoot.get("ticket");
+        String ticket = directTicket == null ? "" : scalar(directTicket, "");
+        if (ticket.isEmpty() && verifyRoot.has("entity") && verifyRoot.get("entity").isJsonObject()) {
+            ticket = string(verifyRoot.getAsJsonObject("entity"), "ticket", "");
+        }
+        if (ticket.isEmpty()) {
+            throw new IOException("网易手机号登录响应缺少 ticket");
+        }
+
+        Map<String, String> finish = mpayBaseParams(false);
+        finish.put("device_id", device.id);
+        finish.put("opt_fields", OPT_FIELDS);
+        finish.put("ticket", ticket);
+        JsonObject finishRoot = parseObject(postForm(
+                SERVICE + "/mpay/api/users/login/mobile/finish?un=" + encodedPhone, finish));
+        return requireUser(finishRoot);
+    }
+
+    private static JsonObject requireUser(JsonObject root) throws IOException {
+        JsonElement user = root.get("user");
+        if (user != null && user.isJsonObject()) {
+            return user.getAsJsonObject();
+        }
+        if (root.has("id") && root.has("token")) {
+            return root;
+        }
+        JsonElement entity = root.get("entity");
+        if (entity != null && entity.isJsonObject()) {
+            JsonObject object = entity.getAsJsonObject();
+            JsonElement nested = object.get("user");
+            if (nested != null && nested.isJsonObject()) {
+                return nested.getAsJsonObject();
+            }
+            if (object.has("id") && object.has("token")) {
+                return object;
+            }
+        }
+        throw new IOException("网易登录响应缺少 user");
+    }
+
+    private static Map<String, String> mpayBaseParams(boolean phoneVerify) {
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("app_channel", "netease");
+        params.put("app_mode", "2");
+        params.put("app_type", "games");
+        params.put("arch", "win_x64");
+        params.put("cv", "c4.2.0");
+        params.put("mcount_app_key", "EEkEEXLymcNjM42yLY3Bn6AO15aGy4yq");
+        params.put("mcount_transaction_id", phoneVerify ? "3" : "0");
+        params.put("process_id", "5555");
+        params.put("sv", "10.0.22621");
+        params.put("updater_cv", "c1.0.0");
+        params.put("game_id", MPAY_PROJECT);
+        params.put("gv", latestLauncherVersion());
+        return params;
+    }
+
+    private static boolean isPhoneNumber(String value) {
+        String normalized = normalizePhone(value);
+        return normalized.matches("1\\d{10}");
+    }
+
+    private static String normalizePhone(String value) {
+        String result = value == null ? "" : value.trim().replace(" ", "").replace("-", "");
+        if (result.startsWith("+86")) {
+            result = result.substring(3);
+        } else if (result.startsWith("86") && result.length() == 13) {
+            result = result.substring(2);
+        }
+        return result;
+    }
+
+    private static String base64(String value) {
+        return Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String urlEncode(String value) {
+        try {
+            return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static String randomMac() {
+        byte[] bytes = new byte[6];
+        SECURE_RANDOM.nextBytes(bytes);
+        StringBuilder builder = new StringBuilder();
+        for (int i = 0; i < bytes.length; i++) {
+            if (i > 0) {
+                builder.append(':');
+            }
+            builder.append(String.format(Locale.ROOT, "%02X", bytes[i] & 0xFF));
+        }
+        return builder.toString();
+    }
+
+    private static byte[] postForm(String url, Map<String, String> parameters) throws IOException {
+        StringBuilder builder = new StringBuilder();
+        for (Map.Entry<String, String> entry : parameters.entrySet()) {
+            if (builder.length() > 0) {
+                builder.append('&');
+            }
+            builder.append(urlEncode(entry.getKey())).append('=').append(urlEncode(entry.getValue()));
+        }
+        byte[] body = builder.toString().getBytes(StandardCharsets.UTF_8);
+        HttpURLConnection connection = open(url, latestLauncherVersion(), null);
+        connection.setRequestMethod("POST");
+        connection.setDoOutput(true);
+        connection.setFixedLengthStreamingMode(body.length);
+        connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+        try (OutputStream output = connection.getOutputStream()) {
+            output.write(body);
+        }
+        return readResponse(connection, url);
+    }
+
+    private static JsonObject parseObject(byte[] bytes) throws IOException {
+        try {
+            return JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
+        } catch (Exception e) {
+            throw new IOException("网易接口返回了非 JSON 内容", e);
+        }
     }
 
     private static void uniSauth(JsonObject cookie, String launcherVersion) throws IOException {
@@ -412,8 +666,20 @@ public final class NetEaseClient {
         byte[] body = bytes.toByteArray();
         if (code < 200 || code >= 300) {
             String message = new String(body, StandardCharsets.UTF_8);
+            String detail = message;
+            try {
+                JsonObject error = JsonParser.parseString(message).getAsJsonObject();
+                String reason = string(error, "reason", "");
+                if (reason.isEmpty()) {
+                    reason = string(error, "message", "");
+                }
+                if (!reason.isEmpty()) {
+                    detail = reason;
+                }
+            } catch (Exception ignored) {
+            }
             throw new IOException("网易接口请求失败（" + url + "），HTTP " + code
-                    + (message.isEmpty() ? "" : "：" + message));
+                    + (detail.isEmpty() ? "" : "：" + detail));
         }
         return body;
     }

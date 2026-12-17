@@ -18,8 +18,9 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * Sauth login plus server and character picker for the NetEase 1.7.10 proxy flow.
- * The picked server and role are stored on the resulting [NetEaseAccount].
+ * NetEase phone/e-mail (or Sauth) login, plus server and character picking for the
+ * Java 1.7.10 loopback proxy flow. The picked server and role are stored on the
+ * resulting [NetEaseAccount].
  */
 class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
 
@@ -27,7 +28,8 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private val main = Handler(Looper.getMainLooper())
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
 
-    private var mode = Mode.LOGIN
+    private var mode = Mode.PASSWORD
+    private var authMode = Mode.PASSWORD
     private var session: NetEaseClient.Session? = null
     private var servers: List<NetEaseClient.Server> = emptyList()
     private var roles: List<String> = emptyList()
@@ -36,7 +38,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private var selectedEndpoint: NetEaseClient.Endpoint? = null
     private var busy = false
 
-    private enum class Mode { LOGIN, SEARCH, ROLES }
+    private enum class Mode { PASSWORD, SAUTH, SEARCH, ROLES }
 
     private data class ServerSelection(
         val info: NetEaseClient.ServerInfo,
@@ -50,9 +52,10 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         setCancelable(true)
         binding.action.setOnClickListener { onAction() }
         binding.back.setOnClickListener { onBack() }
+        binding.methodSwitch.setOnClickListener { onMethodSwitch() }
         binding.cancel.setOnClickListener { dismiss() }
         binding.list.setOnItemClickListener { _, _, position, _ -> onServerOrRole(position) }
-        showMode(Mode.LOGIN)
+        showMode(Mode.PASSWORD)
     }
 
     override fun dismiss() {
@@ -63,14 +66,33 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private fun showMode(next: Mode) {
         mode = next
         binding.input.isEnabled = true
+        binding.password.isEnabled = true
+        binding.methodSwitch.isEnabled = true
         binding.action.isEnabled = true
         binding.action.visibility = View.VISIBLE
         binding.list.visibility = View.GONE
         binding.input.visibility = View.VISIBLE
-        binding.back.visibility = View.VISIBLE
+        binding.back.visibility = View.GONE
+        binding.password.visibility = View.GONE
+        binding.methodSwitch.visibility = View.GONE
         binding.list.adapter = null
         when (next) {
-            Mode.LOGIN -> {
+            Mode.PASSWORD -> {
+                binding.title.text = "网易账号（1.7.10 脱盒）"
+                binding.status.text = "用网易手机号或邮箱密码登录"
+                binding.input.hint = "网易手机号 / 邮箱"
+                binding.input.inputType = InputType.TYPE_CLASS_TEXT
+                binding.input.minLines = 1
+                binding.input.maxLines = 1
+                binding.input.gravity = android.view.Gravity.CENTER_VERTICAL
+                binding.input.setText("")
+                binding.password.setText("")
+                binding.password.visibility = View.VISIBLE
+                binding.action.text = "登录"
+                binding.methodSwitch.visibility = View.VISIBLE
+                binding.methodSwitch.text = "改用 Sauth/Cookie"
+            }
+            Mode.SAUTH -> {
                 binding.title.text = "网易账号（1.7.10 脱盒）"
                 binding.status.text = "粘贴 Sauth/Cookie 登录"
                 binding.input.hint = "粘贴 Sauth / Cookie（整段 JSON 也可以）"
@@ -78,8 +100,10 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 binding.input.minLines = 3
                 binding.input.maxLines = 8
                 binding.input.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                binding.input.setText("")
                 binding.action.text = "登录"
-                binding.back.visibility = View.GONE
+                binding.methodSwitch.visibility = View.VISIBLE
+                binding.methodSwitch.text = "改用账号密码"
             }
             Mode.SEARCH -> {
                 binding.title.text = if (session == null) "网易账号" else "网易服务器"
@@ -91,6 +115,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 binding.input.gravity = android.view.Gravity.CENTER_VERTICAL
                 binding.input.setText("")
                 binding.action.text = "搜索"
+                binding.back.visibility = View.VISIBLE
                 binding.list.visibility = View.VISIBLE
                 setList(servers.map { it.toString() })
             }
@@ -99,6 +124,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 binding.status.text = "选择要进入服务器的角色"
                 binding.input.visibility = View.GONE
                 binding.action.visibility = View.GONE
+                binding.back.visibility = View.VISIBLE
                 binding.list.visibility = View.VISIBLE
                 setList(roles)
             }
@@ -109,13 +135,22 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         binding.list.adapter = ArrayAdapter(context, android.R.layout.simple_list_item_1, items)
     }
 
+    private fun onMethodSwitch() {
+        if (busy) return
+        when (mode) {
+            Mode.PASSWORD -> showMode(Mode.SAUTH)
+            Mode.SAUTH -> showMode(Mode.PASSWORD)
+            else -> Unit
+        }
+    }
+
     private fun onBack() {
         if (busy) return
         when (mode) {
             Mode.ROLES -> showMode(Mode.SEARCH)
             Mode.SEARCH -> {
                 session = null
-                showMode(Mode.LOGIN)
+                showMode(authMode)
             }
             else -> Unit
         }
@@ -124,13 +159,31 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private fun onAction() {
         if (busy) return
         when (mode) {
-            Mode.LOGIN -> login()
+            Mode.PASSWORD -> passwordLogin()
+            Mode.SAUTH -> sauthLogin()
             Mode.SEARCH -> search()
             else -> Unit
         }
     }
 
-    private fun login() {
+    private fun passwordLogin() {
+        val account = binding.input.text?.toString().orEmpty().trim()
+        val password = binding.password.text?.toString().orEmpty()
+        if (account.isEmpty()) {
+            binding.status.text = "请输入网易手机号或邮箱"
+            return
+        }
+        if (password.isEmpty()) {
+            binding.status.text = "请输入密码"
+            return
+        }
+        setBusy(true, "正在登录网易账号…")
+        submit({ NetEaseClient.loginWithCredentials(account, password) }) { result, error ->
+            handleAuthResult(result, error, Mode.PASSWORD)
+        }
+    }
+
+    private fun sauthLogin() {
         val raw = binding.input.text?.toString().orEmpty().trim()
         if (raw.isEmpty()) {
             binding.status.text = "请先粘贴 Sauth/Cookie"
@@ -138,14 +191,19 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         }
         setBusy(true, "正在登录网易账号…")
         submit({ NetEaseClient.loginWithSauth(raw) }) { result, error ->
-            setBusy(false)
-            if (error != null || result == null) {
-                binding.status.text = "登录失败：" + errorText(error)
-            } else {
-                session = result
-                binding.status.text = "登录成功（账号 ${result.userId}），搜索要进入的服务器"
-                showMode(Mode.SEARCH)
-            }
+            handleAuthResult(result, error, Mode.SAUTH)
+        }
+    }
+
+    private fun handleAuthResult(result: NetEaseClient.Session?, error: Throwable?, usedMode: Mode) {
+        setBusy(false)
+        if (error != null || result == null) {
+            binding.status.text = "登录失败：" + errorText(error)
+        } else {
+            session = result
+            authMode = usedMode
+            binding.status.text = "登录成功（账号 ${result.userId}），搜索要进入的服务器"
+            showMode(Mode.SEARCH)
         }
     }
 
@@ -241,6 +299,8 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         binding.action.isEnabled = !value
         binding.back.isEnabled = !value
         binding.input.isEnabled = !value
+        binding.password.isEnabled = !value
+        binding.methodSwitch.isEnabled = !value
         if (status != null) {
             binding.status.text = status
         }

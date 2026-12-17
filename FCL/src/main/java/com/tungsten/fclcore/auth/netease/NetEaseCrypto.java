@@ -156,6 +156,17 @@ public final class NetEaseCrypto {
         }
     }
 
+    /** AES-128/ECB/PKCS#5 with a hex key, used by MPay's e-mail login parameters. */
+    public static String aesEcbPkcs5Hex(String plaintext, String keyHex) {
+        try {
+            Cipher cipher = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(hex(keyHex), "AES"));
+            return hex(cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8))).toLowerCase(Locale.ROOT);
+        } catch (Exception e) {
+            throw new IllegalStateException("Unable to encrypt MPay parameters", e);
+        }
+    }
+
     public static String md5Hex(String value) {
         return md5Hex(value.getBytes(StandardCharsets.UTF_8));
     }

@@ -34,6 +34,17 @@
         android:minLines="3"
         android:textSize="13sp" />
 
+    <com.tungsten.fcllibrary.component.view.FCLEditText
+        android:id="@+id/password"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:hint="密码"
+        android:inputType="textPassword"
+        android:singleLine="true"
+        android:textSize="13sp"
+        android:visibility="gone" />
+
     <com.tungsten.fcllibrary.component.view.FCLButton
         android:id="@+id/action"
         android:layout_width="wrap_content"
@@ -56,6 +67,13 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
         android:orientation="horizontal">
+
+        <com.tungsten.fcllibrary.component.view.FCLButton
+            android:id="@+id/method_switch"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="改用 Sauth/Cookie"
+            android:visibility="gone" />
 
         <com.tungsten.fcllibrary.component.view.FCLButton
             android:id="@+id/back"

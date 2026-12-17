@@ -7,9 +7,9 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.MessageDigest;
-import java.security.PrivateKey;
-import java.security.PublicKey;
 import java.security.SecureRandom;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
@@ -43,13 +43,13 @@ public final class NetEaseCrypto {
     private static final byte[] SKIP32_KEY = "SaintSteve".getBytes(StandardCharsets.US_ASCII);
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    private static final PublicKey AUTH_SERVER_PUBLIC_KEY = loadPublicKey(
+    private static final RSAPublicKey AUTH_SERVER_PUBLIC_KEY = loadPublicKey(
             "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4HJFrYdVTeoSvH6qsnJElfXuf7FnxxFQdz3gRCs66LDr"
                     + "ZfaoGoWt2e/aGIOv8uGHliBWnZP42Ike9Qf5aiYVtQ4mlj2bXZjifHG35LlS1Bq6yCA6k1WevWcrGWOuLzny3j"
                     + "o8Wbdi0lIFMTT2hN98sF2k4YcvyE9zhqxfRNFGVI5kLyxm9CeTKAXGBU5mw3yQWJ8cPRR4866jpGGOhBWlJdil"
                     + "Wt2NES9bid8SbhTT55wqumnVO5J5/DaMyTgKIQngH7NyZQljAhdK5I23dzpGop322n2eQ+mTNLuquwU453o1cby"
                     + "QobgC6vh5/F1QT2INBR2qYCnRzzJ6hrhE5kIMZwIDAQAB");
-    private static final PrivateKey CLIENT_SIGNING_PRIVATE_KEY = loadPrivateKey(
+    private static final RSAPrivateKey CLIENT_SIGNING_PRIVATE_KEY = loadPrivateKey(
             "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDobJGIddxcs08xzTIVFanc4/84J1DbxiW7wLok"
                     + "Irap3txzyyMXj+AcDa8jLopLJkMg9rZLzL50Dwp+hmTTgiIcjkM1DVREsRBltzqjVNyiYPL2VGHLn+/eEivjhLN"
                     + "WUMcWrlAoJ5JJBi22oGPLlKDVJpg33JPI5nPZpwufdB0ecn2V0CAeeGyswQyAaqIjoiYOoP3HipjEYGQHp1RsA"
@@ -209,7 +209,7 @@ public final class NetEaseCrypto {
                 crcSalt.getBytes(StandardCharsets.UTF_8),
                 gameVersion.getBytes(StandardCharsets.UTF_8),
                 MC_VERSION_SALT));
-        byte[] signedContext = rsa(Cipher.DECRYPT_MODE, AUTH_SERVER_PUBLIC_KEY, signContent);
+        byte[] signedContext = rsaPublicDecrypt(AUTH_SERVER_PUBLIC_KEY, signContent);
         if (signedContext.length < 51) {
             throw new IllegalArgumentException("Invalid NetEase auth context");
         }
@@ -218,7 +218,7 @@ public final class NetEaseCrypto {
         if (!MessageDigest.isEqual(checksum, sha256(loginSeed))) {
             throw new IllegalArgumentException("NetEase auth context checksum mismatch");
         }
-        byte[] signData = rsa(Cipher.ENCRYPT_MODE, CLIENT_SIGNING_PRIVATE_KEY, concat(clientKey, sign));
+        byte[] signData = rsaPrivateEncrypt(CLIENT_SIGNING_PRIVATE_KEY, concat(clientKey, sign));
 
         LegacyBuffer payload = new LegacyBuffer();
         payload.writeInt(authId);
@@ -325,28 +325,70 @@ public final class NetEaseCrypto {
         }
     }
 
-    private static byte[] rsa(int mode, java.security.Key key, byte[] value) {
-        try {
-            Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
-            cipher.init(mode, key);
-            return cipher.doFinal(value);
-        } catch (Exception e) {
-            throw new IllegalStateException("Unable to process NetEase RSA payload", e);
+    /**
+     * Raw RSA "public decrypt" used by the auth server context. Android's Conscrypt does not
+     * guarantee Cipher support for decrypting with a public key, so use the RSA definition directly.
+     */
+    private static byte[] rsaPublicDecrypt(RSAPublicKey key, byte[] value) {
+        int size = (key.getModulus().bitLength() + 7) / 8;
+        byte[] block = new BigInteger(1, value).modPow(key.getPublicExponent(), key.getModulus())
+                .toByteArray();
+        byte[] em = fixedLength(block, size);
+        if (em.length < 11 || em[0] != 0 || em[1] != 1) {
+            throw new IllegalArgumentException("Invalid NetEase RSA signature block");
         }
+        int index = 2;
+        while (index < em.length && em[index] == (byte) 0xFF) {
+            index++;
+        }
+        if (index >= em.length || em[index] != 0 || index - 2 < 8) {
+            throw new IllegalArgumentException("Invalid NetEase RSA padding");
+        }
+        return Arrays.copyOfRange(em, index + 1, em.length);
     }
 
-    private static PublicKey loadPublicKey(String base64) {
+    /** Raw RSA "private encrypt with PKCS#1 v1.5 type 1 padding", the counterpart of the above. */
+    private static byte[] rsaPrivateEncrypt(RSAPrivateKey key, byte[] value) {
+        int size = (key.getModulus().bitLength() + 7) / 8;
+        int padding = size - value.length - 3;
+        if (padding < 8) {
+            throw new IllegalArgumentException("NetEase RSA payload is too large");
+        }
+        byte[] em = new byte[size];
+        em[0] = 0;
+        em[1] = 1;
+        Arrays.fill(em, 2, 2 + padding, (byte) 0xFF);
+        em[2 + padding] = 0;
+        System.arraycopy(value, 0, em, 3 + padding, value.length);
+        byte[] result = new BigInteger(1, em).modPow(key.getPrivateExponent(), key.getModulus())
+                .toByteArray();
+        return fixedLength(result, size);
+    }
+
+    private static byte[] fixedLength(byte[] value, int size) {
+        if (value.length == size) {
+            return value;
+        }
+        if (value.length > size) {
+            return Arrays.copyOfRange(value, value.length - size, value.length);
+        }
+        byte[] result = new byte[size];
+        System.arraycopy(value, 0, result, size - value.length, value.length);
+        return result;
+    }
+
+    private static RSAPublicKey loadPublicKey(String base64) {
         try {
-            return KeyFactory.getInstance("RSA").generatePublic(
+            return (RSAPublicKey) KeyFactory.getInstance("RSA").generatePublic(
                     new X509EncodedKeySpec(Base64.getDecoder().decode(base64)));
         } catch (Exception e) {
             throw new ExceptionInInitializerError(e);
         }
     }
 
-    private static PrivateKey loadPrivateKey(String base64) {
+    private static RSAPrivateKey loadPrivateKey(String base64) {
         try {
-            return KeyFactory.getInstance("RSA").generatePrivate(
+            return (RSAPrivateKey) KeyFactory.getInstance("RSA").generatePrivate(
                     new PKCS8EncodedKeySpec(Base64.getDecoder().decode(base64)));
         } catch (Exception e) {
             throw new ExceptionInInitializerError(e);

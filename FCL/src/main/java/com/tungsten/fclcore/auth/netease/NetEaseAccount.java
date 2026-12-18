@@ -86,29 +86,59 @@ public final class NetEaseAccount extends Account {
             String address;
             synchronized (loginLock) {
                 long now = System.currentTimeMillis();
+                String alternateToken = "";
                 if (lastRefreshTime == 0 || now - lastRefreshTime > REFRESH_INTERVAL_MILLIS) {
-                    try {
-                        NetEaseClient.Session refreshed = NetEaseClient.refreshSession(session);
-                        replaceSession(refreshed);
-                        lastRefreshTime = now;
-                    } catch (NetEaseClient.LoginExpiredException e) {
-                        Logging.LOG.log(Level.WARNING, "NetEase login expired, trying to restore from Sauth", e);
+                    NetEaseClient.Session previous = session;
+                    NetEaseClient.Session updated = null;
+                    if (previous.sauth != null && !previous.sauth.isEmpty()) {
+                        // A full login-otp/authentication-otp round issues the same kind of token
+                        // the official launcher uses for Minecraft, while /authentication/update
+                        // is only the HTTP refresh path. Prefer the full login and keep the old
+                        // token as a fallback for the game auth server.
                         try {
-                            NetEaseClient.Session restored = restoreSession();
-                            replaceSession(restored);
-                            lastRefreshTime = now;
-                            Logging.LOG.log(Level.INFO, "NetEase session restored from Sauth");
-                        } catch (Exception restoreError) {
-                            Logging.LOG.log(Level.WARNING, "NetEase Sauth restore failed", restoreError);
-                            throw new AuthenticationException("网易登录已过期，请在账户页删除该账号后重新登录", restoreError);
+                            NetEaseClient.Session fresh = NetEaseClient.loginWithSauth(previous.sauth);
+                            if (fresh.userId.equals(previous.userId)) {
+                                updated = fresh;
+                                Logging.LOG.log(Level.INFO, "NetEase session refreshed from Sauth");
+                            } else {
+                                Logging.LOG.log(Level.WARNING, "NetEase Sauth login returned a different account");
+                            }
+                        } catch (Exception e) {
+                            Logging.LOG.log(Level.WARNING, "NetEase Sauth login failed, trying token refresh", e);
                         }
-                    } catch (Exception e) {
-                        Logging.LOG.log(Level.WARNING, "NetEase token refresh failed", e);
+                    } else {
+                        Logging.LOG.log(Level.WARNING, "NetEase account has no Sauth; using token refresh only");
+                    }
+                    if (updated == null) {
+                        try {
+                            updated = NetEaseClient.refreshSession(previous);
+                        } catch (NetEaseClient.LoginExpiredException e) {
+                            Logging.LOG.log(Level.WARNING, "NetEase login expired, trying to restore from Sauth", e);
+                            try {
+                                NetEaseClient.Session restored = restoreSession();
+                                replaceSession(restored);
+                                updated = restored;
+                                lastRefreshTime = now;
+                                Logging.LOG.log(Level.INFO, "NetEase session restored from Sauth");
+                            } catch (Exception restoreError) {
+                                Logging.LOG.log(Level.WARNING, "NetEase Sauth restore failed", restoreError);
+                                throw new AuthenticationException("网易登录已过期，请在账户页删除该账号后重新登录", restoreError);
+                            }
+                        } catch (Exception e) {
+                            Logging.LOG.log(Level.WARNING, "NetEase token refresh failed", e);
+                        }
+                    }
+                    if (updated != null) {
+                        if (!updated.token.equals(previous.token) && !previous.token.isEmpty()) {
+                            alternateToken = previous.token;
+                        }
+                        replaceSession(updated);
+                        lastRefreshTime = now;
                     }
                 }
                 address = NetEaseProxy.get().start(new NetEaseProxy.Target(
-                        session.userId, session.token, session.launcherVersion, serverId, serverName,
-                        serverHost, serverPort, roleName, "{\"mods\":[]}"));
+                        session.userId, session.token, alternateToken, session.launcherVersion, serverId,
+                        serverName, serverHost, serverPort, roleName, "{\"mods\":[]}"));
             }
             return new NetEaseAuthInfo(roleName, uuid, UUIDTypeAdapter.fromUUID(UUID.randomUUID()),
                     AuthInfo.USER_TYPE_MSA, "{}", address);

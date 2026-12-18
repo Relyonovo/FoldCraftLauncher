@@ -220,13 +220,23 @@ public final class NetEaseCrypto {
     /** Builds the first packet sent to a NetEase auth server. */
     public static byte[] authHandshake(int userId, String userToken, byte[] context, String gameVersion,
                                        String launcherVersion, String crcSalt) {
+        return authHandshake(userId, userToken, context, gameVersion, launcherVersion, crcSalt, true);
+    }
+
+    /**
+     * Same handshake with an optional plain auth id. Some accounts are looked up by the raw user
+     * id instead of the Skip32-encrypted id; the reference client tries the plain form as a
+     * fallback when the encrypted id is rejected.
+     */
+    public static byte[] authHandshake(int userId, String userToken, byte[] context, String gameVersion,
+                                       String launcherVersion, String crcSalt, boolean skip32) {
         if (context.length != 272) {
             throw new IllegalArgumentException("Invalid NetEase auth context");
         }
         byte[] token = asciiToken(userToken);
         byte[] loginSeed = Arrays.copyOfRange(context, 0, 16);
         byte[] signContent = Arrays.copyOfRange(context, 16, 272);
-        int authId = skip32Encrypt(userId, SKIP32_KEY);
+        int authId = skip32 ? skip32Encrypt(userId, SKIP32_KEY) : userId;
         byte[] encryptedSeed = aesEcb(loginSeed, xor(token, TOKEN_KEY));
         byte[] sign = sha256(concat(
                 littleEndianInt(authId),

@@ -340,7 +340,7 @@ public final class NetEaseClient {
         checkSuccess(response, "续期登录");
         JsonObject entity = requireObject(response, "entity");
         String newToken = string(entity, "token", "");
-        if (newToken.length() != 16) {
+        if (newToken.length() != 16 && !(newToken.length() == 32 && newToken.matches("[0-9a-fA-F]{32}"))) {
             throw new IOException("网易续期响应 token 长度异常");
         }
         if (!newToken.equals(session.token)) {

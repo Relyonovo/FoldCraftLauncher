@@ -84,6 +84,9 @@ public final class NetEaseProxy {
         public final List<Credential> extraCredentials;
         /** Optional extra CRC salt derived from the login response. */
         public final String extraSalt;
+        /** Other account identifiers from authentication-otp, tried as Yggdrasil auth-id fallbacks. */
+        public final String aid;
+        public final String sdkUid;
         public final String launcherVersion;
         public final String serverId;
         public final String serverName;
@@ -93,13 +96,15 @@ public final class NetEaseProxy {
         public final String modInfo;
 
         public Target(String userId, String token, String alternateToken, List<Credential> extraCredentials,
-                      String extraSalt, String launcherVersion, String serverId, String serverName,
-                      String host, int port, String roleName, String modInfo) {
+                      String extraSalt, String aid, String sdkUid, String launcherVersion, String serverId,
+                      String serverName, String host, int port, String roleName, String modInfo) {
             this.userId = userId;
             this.token = token;
             this.alternateToken = alternateToken == null ? "" : alternateToken;
             this.extraCredentials = extraCredentials == null ? new ArrayList<>() : extraCredentials;
             this.extraSalt = extraSalt == null ? "" : extraSalt;
+            this.aid = aid == null ? "" : aid;
+            this.sdkUid = sdkUid == null ? "" : sdkUid;
             this.launcherVersion = launcherVersion;
             this.serverId = serverId;
             this.serverName = serverName;
@@ -118,6 +123,7 @@ public final class NetEaseProxy {
             return port == other.port && host.equals(other.host) && userId.equals(other.userId)
                     && token.equals(other.token) && alternateToken.equals(other.alternateToken)
                     && extraCredentials.equals(other.extraCredentials) && extraSalt.equals(other.extraSalt)
+                    && aid.equals(other.aid) && sdkUid.equals(other.sdkUid)
                     && serverId.equals(other.serverId)
                     && roleName.equals(other.roleName) && launcherVersion.equals(other.launcherVersion)
                     && modInfo.equals(other.modInfo);
@@ -125,7 +131,7 @@ public final class NetEaseProxy {
 
         @Override
         public int hashCode() {
-            return (userId + token + alternateToken + extraCredentials + extraSalt + serverId
+            return (userId + token + alternateToken + extraCredentials + extraSalt + aid + sdkUid + serverId
                     + roleName + host + port).hashCode();
         }
     }
@@ -381,7 +387,7 @@ public final class NetEaseProxy {
                     for (NetEaseClient.Endpoint server : servers) {
                         try {
                             authenticateOnce(target, serverHash, server, gameVersion, salt, version,
-                                    token, true);
+                                    token, true, target.userId);
                             Logging.LOG.log(Level.INFO, "NetEase auth accepted: token#" + tokenIndex
                                     + " " + credential.label + ", salt " + salt.substring(0, 6)
                                     + "…, launcher " + version);
@@ -399,6 +405,41 @@ public final class NetEaseProxy {
                 }
             }
             Logging.LOG.log(Level.INFO, "NetEase auth: token#" + tokenIndex + " " + credential.label
+                    + " rejected, status=" + rejectCodes + (networkError ? ", network errors" : ""));
+        }
+
+        // The auth-otp response also carries the NetEase account id and SDK uid. The reference
+        // clients use the entity_id, but some accounts may be keyed by one of the other ids.
+        List<Credential> userIds = new ArrayList<>();
+        addCredential(userIds, "aid", target.aid);
+        addCredential(userIds, "sdkuid", target.sdkUid);
+        for (Credential userIdCandidate : userIds) {
+            if (!userIdCandidate.token.matches("\\d+")) {
+                continue;
+            }
+            Set<Integer> rejectCodes = new LinkedHashSet<>();
+            boolean networkError = false;
+            for (int saltIndex = 0; saltIndex < Math.min(2, salts.size()); saltIndex++) {
+                String salt = salts.get(saltIndex);
+                String version = versions.get(0);
+                for (NetEaseClient.Endpoint server : servers) {
+                    try {
+                        authenticateOnce(target, serverHash, server, gameVersion, salt, version,
+                                target.token, true, userIdCandidate.token);
+                        Logging.LOG.log(Level.INFO, "NetEase auth accepted: authId="
+                                + userIdCandidate.label + ", salt " + salt.substring(0, 6)
+                                + "…, launcher " + version);
+                        return;
+                    } catch (AuthRejectedException e) {
+                        last = e;
+                        rejectCodes.add(e.code);
+                    } catch (Exception e) {
+                        last = e;
+                        networkError = true;
+                    }
+                }
+            }
+            Logging.LOG.log(Level.INFO, "NetEase auth: authId=" + userIdCandidate.label
                     + " rejected, status=" + rejectCodes + (networkError ? ", network errors" : ""));
         }
         throw new IOException("网易进服认证失败", last);
@@ -437,7 +478,7 @@ public final class NetEaseProxy {
 
     private void authenticateOnce(Target target, String serverHash, NetEaseClient.Endpoint server,
                                  String gameVersion, String crcSalt, String launcherVersion,
-                                 String token, boolean skip32) throws IOException {
+                                 String token, boolean skip32, String rawUserId) throws IOException {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(server.host, server.port), 10000);
             socket.setSoTimeout(30000);
@@ -450,7 +491,7 @@ public final class NetEaseProxy {
             }
             byte[] remoteKey = Arrays.copyOf(context, 16);
             output.write(NetEaseCrypto.authHandshake(
-                    Integer.parseInt(target.userId), token, context, gameVersion,
+                    Integer.parseInt(rawUserId), token, context, gameVersion,
                     launcherVersion, crcSalt, skip32));
             output.flush();
             byte[] status = readLeFrame(input);
@@ -464,7 +505,7 @@ public final class NetEaseProxy {
             NetEaseCrypto.ChaChaCipher encrypt = NetEaseCrypto.authCipher(token, remoteKey, true);
             NetEaseCrypto.ChaChaCipher decrypt = NetEaseCrypto.authCipher(token, remoteKey, false);
             byte[] body = NetEaseCrypto.authBody(serverHash, Long.parseLong(target.serverId),
-                    gameVersion, target.modInfo, Integer.parseInt(target.userId), remoteKey,
+                    gameVersion, target.modInfo, Integer.parseInt(rawUserId), remoteKey,
                     launcherVersion, crcSalt);
             output.write(NetEaseCrypto.chachaPack(encrypt, (byte) 9, body));
             output.flush();

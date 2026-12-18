@@ -142,8 +142,9 @@ public final class NetEaseAccount extends Account {
                 }
                 address = NetEaseProxy.get().start(new NetEaseProxy.Target(
                         session.userId, session.token, alternateToken, extraCredentials(session),
-                        isHex32(session.sead) ? session.sead : "", session.launcherVersion, serverId,
-                        serverName, serverHost, serverPort, roleName, "{\"mods\":[]}"));
+                        isHex32(session.sead) ? session.sead : "", session.aid, session.sdkUid,
+                        session.launcherVersion, serverId, serverName, serverHost, serverPort, roleName,
+                        "{\"mods\":[]}"));
             }
             return new NetEaseAuthInfo(roleName, uuid, UUIDTypeAdapter.fromUUID(UUID.randomUUID()),
                     AuthInfo.USER_TYPE_MSA, "{}", address);
@@ -159,6 +160,7 @@ public final class NetEaseAccount extends Account {
         addExtraCredential(result, "access", session.accessToken);
         addExtraCredential(result, "sead", session.sead);
         addExtraCredential(result, "mpay", session.mpayToken);
+        addExtraCredential(result, "sdkuid", session.sdkUid);
         return result;
     }
 

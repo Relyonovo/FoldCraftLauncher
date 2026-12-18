@@ -61,17 +61,25 @@ public final class NetEaseClient {
         public final String accessToken;
         public final String sead;
         public final String mpayToken;
+        /** Other account identifiers returned by authentication-otp, tried only as auth-id fallbacks. */
+        public final String aid;
+        public final String sdkUid;
 
         public Session(String userId, String token, String accountName, String launcherVersion) {
-            this(userId, token, accountName, launcherVersion, "", "", "", "");
+            this(userId, token, accountName, launcherVersion, "", "", "", "", "", "");
         }
 
         public Session(String userId, String token, String accountName, String launcherVersion, String sauth) {
-            this(userId, token, accountName, launcherVersion, sauth, "", "", "");
+            this(userId, token, accountName, launcherVersion, sauth, "", "", "", "", "");
         }
 
         public Session(String userId, String token, String accountName, String launcherVersion, String sauth,
                        String accessToken, String sead, String mpayToken) {
+            this(userId, token, accountName, launcherVersion, sauth, accessToken, sead, mpayToken, "", "");
+        }
+
+        public Session(String userId, String token, String accountName, String launcherVersion, String sauth,
+                       String accessToken, String sead, String mpayToken, String aid, String sdkUid) {
             this.userId = userId;
             this.token = token;
             this.accountName = accountName == null ? "" : accountName;
@@ -80,6 +88,8 @@ public final class NetEaseClient {
             this.accessToken = accessToken == null ? "" : accessToken;
             this.sead = sead == null ? "" : sead;
             this.mpayToken = mpayToken == null ? "" : mpayToken;
+            this.aid = aid == null ? "" : aid;
+            this.sdkUid = sdkUid == null ? "" : sdkUid;
         }
     }
 
@@ -287,9 +297,12 @@ public final class NetEaseClient {
         JsonObject otp = requireObject(loginResponse, "entity");
         String aid = scalar(otp.get("aid"), "");
         String otpToken = string(otp, "otp_token", "");
+        int loginVerifyStatus = intValue(otp.get("verify_status"), 0);
         if (aid.isEmpty() || otpToken.isEmpty()) {
             throw new IOException("网易登录响应缺少 aid/otp_token");
         }
+        Logging.LOG.log(Level.INFO, "NetEase login-otp: aid=" + aid + " verify_status=" + loginVerifyStatus
+                + " lock_time=" + scalar(otp.get("lock_time"), ""));
 
         String udid = string(cookie, "udid", "");
         JsonObject device = new JsonObject();
@@ -328,6 +341,7 @@ public final class NetEaseClient {
         auth.addProperty("hasGmail", false);
         auth.addProperty("otp_token", otpToken);
         auth.addProperty("lock_time", 0);
+        auth.addProperty("verify_status", loginVerifyStatus);
         auth.addProperty("is_register", true);
 
         byte[] encrypted = NetEaseCrypto.httpEncrypt(auth.toString().getBytes(StandardCharsets.UTF_8));
@@ -345,10 +359,16 @@ public final class NetEaseClient {
         String sead = string(user, "sead", "");
         String accessToken = string(user, "access_token", "");
         String mpayToken = string(cookie, "sessionid", "");
-        Logging.LOG.log(Level.INFO, "NetEase auth-otp: token=" + token.length() + " sead=" + sead.length()
+        String authAid = string(user, "aid", aid);
+        String sdkUid = string(user, "sdkuid", "");
+        Logging.LOG.log(Level.INFO, "NetEase auth-otp: entity_id=" + userId + " aid=" + authAid
+                + " sdkuid=" + sdkUid + " is_register=" + scalar(user.get("is_register"), "")
+                + " verify_status=" + scalar(user.get("verify_status"), "")
+                + " token=" + token.length() + " sead=" + sead.length()
                 + " access_token=" + accessToken.length() + " mpay=" + mpayToken.length()
                 + " entity_fields=" + user.keySet());
-        Session session = new Session(userId, token, account, launcherVersion, inner, accessToken, sead, mpayToken);
+        Session session = new Session(userId, token, account, launcherVersion, inner, accessToken, sead,
+                mpayToken, authAid, sdkUid);
         try {
             interconnLoginStart(session);
         } catch (Exception ignored) {
@@ -398,7 +418,7 @@ public final class NetEaseClient {
             Logging.LOG.log(Level.INFO, "NetEase login token refreshed");
         }
         return new Session(session.userId, newToken, session.accountName, session.launcherVersion,
-                session.sauth, session.accessToken, session.sead, session.mpayToken);
+                session.sauth, session.accessToken, session.sead, session.mpayToken, session.aid, session.sdkUid);
     }
 
     /** Logs in with a NetEase phone number or e-mail and password, then runs the normal X19 login. */

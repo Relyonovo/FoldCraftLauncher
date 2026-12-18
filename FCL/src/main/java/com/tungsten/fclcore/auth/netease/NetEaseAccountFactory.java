@@ -46,7 +46,7 @@ public final class NetEaseAccountFactory extends AccountFactory<NetEaseAccount> 
             launcherVersion = NetEaseClient.latestLauncherVersion();
         }
         NetEaseClient.Session session = new NetEaseClient.Session(userId, token,
-                value(storage, "accountName"), launcherVersion);
+                value(storage, "accountName"), launcherVersion, value(storage, "sauth"));
         return new NetEaseAccount(session, serverId, serverName, serverHost, serverPort, roleName);
     }
 

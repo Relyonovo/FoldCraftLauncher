@@ -56,12 +56,25 @@ public final class NetEaseClient {
         public final String token;
         public final String accountName;
         public final String launcherVersion;
+        public final String sauth;
 
         public Session(String userId, String token, String accountName, String launcherVersion) {
+            this(userId, token, accountName, launcherVersion, "");
+        }
+
+        public Session(String userId, String token, String accountName, String launcherVersion, String sauth) {
             this.userId = userId;
             this.token = token;
             this.accountName = accountName == null ? "" : accountName;
             this.launcherVersion = launcherVersion;
+            this.sauth = sauth == null ? "" : sauth;
+        }
+    }
+
+    /** The stored X19 token can no longer be refreshed and the account must log in again. */
+    public static final class LoginExpiredException extends IOException {
+        public LoginExpiredException(String message) {
+            super(message);
         }
     }
 
@@ -205,6 +218,16 @@ public final class NetEaseClient {
         }
     }
 
+    private static boolean isLoginExpiredResponse(JsonObject response) {
+        int code = intValue(response.get("code"), 0);
+        if (code == 10 || code == 22) {
+            return true;
+        }
+        String message = string(response, "message", "");
+        return message.contains("请先登录") || message.contains("登录已过期")
+                || message.contains("账号被顶");
+    }
+
     private static boolean isHex32(String value) {
         if (value == null || value.length() != 32) {
             return false;
@@ -280,7 +303,7 @@ public final class NetEaseClient {
             throw new IOException("网易登录响应缺少 entity_id/token");
         }
         String account = string(user, "account", "");
-        Session session = new Session(userId, token, account, launcherVersion);
+        Session session = new Session(userId, token, account, launcherVersion, cookie.toString());
         try {
             interconnLoginStart(session);
         } catch (Exception ignored) {
@@ -310,6 +333,10 @@ public final class NetEaseClient {
                 session.launcherVersion, headers, "application/json; charset=utf-8");
         JsonObject response = JsonParser.parseString(
                 new String(NetEaseCrypto.httpDecrypt(responseBytes), StandardCharsets.UTF_8)).getAsJsonObject();
+        if (isLoginExpiredResponse(response)) {
+            throw new LoginExpiredException("网易登录已过期："
+                    + string(response, "message", "请重新登录"));
+        }
         checkSuccess(response, "续期登录");
         JsonObject entity = requireObject(response, "entity");
         String newToken = string(entity, "token", "");
@@ -319,7 +346,8 @@ public final class NetEaseClient {
         if (!newToken.equals(session.token)) {
             Logging.LOG.log(Level.INFO, "NetEase login token refreshed");
         }
-        return new Session(session.userId, newToken, session.accountName, session.launcherVersion);
+        return new Session(session.userId, newToken, session.accountName, session.launcherVersion,
+                session.sauth);
     }
 
     /** Logs in with a NetEase phone number or e-mail and password, then runs the normal X19 login. */

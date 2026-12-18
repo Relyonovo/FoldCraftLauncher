@@ -89,11 +89,19 @@ public final class NetEaseAccount extends Account {
                 if (lastRefreshTime == 0 || now - lastRefreshTime > REFRESH_INTERVAL_MILLIS) {
                     try {
                         NetEaseClient.Session refreshed = NetEaseClient.refreshSession(session);
-                        if (!refreshed.token.equals(session.token)) {
-                            session = refreshed;
-                            invalidate();
-                        }
+                        replaceSession(refreshed);
                         lastRefreshTime = now;
+                    } catch (NetEaseClient.LoginExpiredException e) {
+                        Logging.LOG.log(Level.WARNING, "NetEase login expired, trying to restore from Sauth", e);
+                        try {
+                            NetEaseClient.Session restored = restoreSession();
+                            replaceSession(restored);
+                            lastRefreshTime = now;
+                            Logging.LOG.log(Level.INFO, "NetEase session restored from Sauth");
+                        } catch (Exception restoreError) {
+                            Logging.LOG.log(Level.WARNING, "NetEase Sauth restore failed", restoreError);
+                            throw new AuthenticationException("网易登录已过期，请在账户页删除该账号后重新登录", restoreError);
+                        }
                     } catch (Exception e) {
                         Logging.LOG.log(Level.WARNING, "NetEase token refresh failed", e);
                     }
@@ -104,9 +112,31 @@ public final class NetEaseAccount extends Account {
             }
             return new NetEaseAuthInfo(roleName, uuid, UUIDTypeAdapter.fromUUID(UUID.randomUUID()),
                     AuthInfo.USER_TYPE_MSA, "{}", address);
+        } catch (AuthenticationException e) {
+            throw e;
         } catch (IOException | RuntimeException e) {
             throw new AuthenticationException("Unable to start the NetEase proxy", e);
         }
+    }
+
+    private NetEaseClient.Session restoreSession() throws IOException {
+        if (session.sauth == null || session.sauth.isEmpty()) {
+            throw new IOException("没有保存的 Sauth");
+        }
+        NetEaseClient.Session restored = NetEaseClient.loginWithSauth(session.sauth);
+        if (!restored.userId.equals(session.userId)) {
+            throw new IOException("Sauth 重新登录得到的账号与当前账号不一致");
+        }
+        return restored;
+    }
+
+    private void replaceSession(NetEaseClient.Session updated) {
+        if (updated.token.equals(session.token) && updated.launcherVersion.equals(session.launcherVersion)
+                && updated.sauth.equals(session.sauth)) {
+            return;
+        }
+        session = updated;
+        invalidate();
     }
 
     @Override
@@ -121,6 +151,7 @@ public final class NetEaseAccount extends Account {
         storage.put("token", session.token);
         storage.put("accountName", session.accountName);
         storage.put("launcherVersion", session.launcherVersion);
+        storage.put("sauth", session.sauth);
         storage.put("serverId", serverId);
         storage.put("serverName", serverName);
         storage.put("serverHost", serverHost);

@@ -51,11 +51,39 @@ public final class NetEaseProxy {
         return INSTANCE;
     }
 
+    public static final class Credential {
+        public final String label;
+        public final String token;
+
+        public Credential(String label, String token) {
+            this.label = label;
+            this.token = token;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof Credential)) {
+                return false;
+            }
+            Credential other = (Credential) o;
+            return label.equals(other.label) && token.equals(other.token);
+        }
+
+        @Override
+        public int hashCode() {
+            return (label + ":" + token).hashCode();
+        }
+    }
+
     public static final class Target {
         public final String userId;
         public final String token;
         /** Previous token, tried when the freshly issued one is rejected by the game auth server. */
         public final String alternateToken;
+        /** Extra tokens from the login response (access_token/sead/mpay), tried as fallbacks. */
+        public final List<Credential> extraCredentials;
+        /** Optional extra CRC salt derived from the login response. */
+        public final String extraSalt;
         public final String launcherVersion;
         public final String serverId;
         public final String serverName;
@@ -64,11 +92,14 @@ public final class NetEaseProxy {
         public final String roleName;
         public final String modInfo;
 
-        public Target(String userId, String token, String alternateToken, String launcherVersion, String serverId,
-                      String serverName, String host, int port, String roleName, String modInfo) {
+        public Target(String userId, String token, String alternateToken, List<Credential> extraCredentials,
+                      String extraSalt, String launcherVersion, String serverId, String serverName,
+                      String host, int port, String roleName, String modInfo) {
             this.userId = userId;
             this.token = token;
             this.alternateToken = alternateToken == null ? "" : alternateToken;
+            this.extraCredentials = extraCredentials == null ? new ArrayList<>() : extraCredentials;
+            this.extraSalt = extraSalt == null ? "" : extraSalt;
             this.launcherVersion = launcherVersion;
             this.serverId = serverId;
             this.serverName = serverName;
@@ -86,6 +117,7 @@ public final class NetEaseProxy {
             Target other = (Target) o;
             return port == other.port && host.equals(other.host) && userId.equals(other.userId)
                     && token.equals(other.token) && alternateToken.equals(other.alternateToken)
+                    && extraCredentials.equals(other.extraCredentials) && extraSalt.equals(other.extraSalt)
                     && serverId.equals(other.serverId)
                     && roleName.equals(other.roleName) && launcherVersion.equals(other.launcherVersion)
                     && modInfo.equals(other.modInfo);
@@ -93,7 +125,8 @@ public final class NetEaseProxy {
 
         @Override
         public int hashCode() {
-            return (userId + token + alternateToken + serverId + roleName + host + port).hashCode();
+            return (userId + token + alternateToken + extraCredentials + extraSalt + serverId
+                    + roleName + host + port).hashCode();
         }
     }
 
@@ -272,9 +305,10 @@ public final class NetEaseProxy {
      * Authenticates against the NetEase authserver list. A rejected handshake can mean a stale
      * launcher CRC salt, a launcher version that no longer matches the salt, or a token that the
      * game auth server does not accept while the HTTP endpoints still do. The current salt is
-     * fetched at runtime, then known salts, older launcher versions, the previous token and the
-     * plain (non-Skip32) auth id are tried. The combination that succeeds is used for the join
-     * body in the same connection.
+     * fetched at runtime, then known salts, older launcher versions and any extra tokens from the
+     * login response are tried. The combination that succeeds is used for the join body in the
+     * same connection. The plain (non-Skip32) auth id is not tried: the game auth server resolves
+     * the raw id to an unknown user, so Skip32 is the wanted form.
      */
     private void authenticate(Target target, String serverHash, String gameVersion) throws IOException {
         List<NetEaseClient.Endpoint> servers = NetEaseClient.fetchAuthServers();
@@ -285,6 +319,9 @@ public final class NetEaseProxy {
         List<String> salts = new ArrayList<>();
         if (remoteSalt != null) {
             salts.add(remoteSalt);
+        }
+        if (isHex32(target.extraSalt) && !salts.contains(target.extraSalt)) {
+            salts.add(target.extraSalt);
         }
         for (String salt : NetEaseCrypto.CRC_SALT_CANDIDATES) {
             if (!salts.contains(salt)) {
@@ -300,72 +337,96 @@ public final class NetEaseProxy {
         addVersion(versions, "1.15.29.18667");
         addVersion(versions, "1.15.28.11160");
 
-        List<String> tokens = new ArrayList<>();
-        tokens.add(target.token);
-        if (!target.alternateToken.isEmpty() && !tokens.contains(target.alternateToken)) {
-            tokens.add(target.alternateToken);
+        List<Credential> tokens = new ArrayList<>();
+        addCredential(tokens, "token", target.token);
+        addCredential(tokens, "previous", target.alternateToken);
+        for (Credential credential : target.extraCredentials) {
+            addCredential(tokens, credential.label, credential.token);
         }
-        Logging.LOG.log(Level.INFO, "NetEase auth: " + tokens.size() + " token(s), " + salts.size()
-                + " salt(s), " + versions.size() + " launcher version(s), salt source="
-                + (remoteSalt == null ? "built-in" : "api"));
+        Logging.LOG.log(Level.INFO, "NetEase auth: " + tokens.size() + " token(s), "
+                + salts.size() + " salt(s), " + versions.size() + " launcher version(s), salt source="
+                + (remoteSalt == null ? "built-in" : "api")
+                + (target.extraSalt.isEmpty() ? "" : ", extra salt"));
 
         Exception last = null;
         for (int tokenIndex = 0; tokenIndex < tokens.size(); tokenIndex++) {
-            String token = tokens.get(tokenIndex);
+            Credential credential = tokens.get(tokenIndex);
+            String token = credential.token;
             try {
                 NetEaseClient.interconnGameStart(
                         new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
                         target.serverId);
-                Logging.LOG.log(Level.INFO, "NetEase game session started (token#" + tokenIndex + ")");
+                Logging.LOG.log(Level.INFO, "NetEase game session started (token#" + tokenIndex
+                        + " " + credential.label + ")");
             } catch (Exception e) {
                 last = e;
-                Logging.LOG.log(Level.WARNING, "NetEase game session failed (token#" + tokenIndex + "): "
-                        + e.getMessage());
+                Logging.LOG.log(Level.WARNING, "NetEase game session failed (token#" + tokenIndex
+                        + " " + credential.label + "): " + e.getMessage());
                 continue;
             }
-            for (int modeIndex = 0; modeIndex < 2; modeIndex++) {
-                boolean skip32 = modeIndex == 0;
-                Set<Integer> rejectCodes = new LinkedHashSet<>();
-                boolean networkError = false;
-                int versionLimit = (tokenIndex > 0 || !skip32) ? 1 : versions.size();
-                for (int versionIndex = 0; versionIndex < versionLimit; versionIndex++) {
-                    String version = versions.get(versionIndex);
-                    int saltLimit;
-                    if (tokenIndex > 0 || !skip32) {
-                        // The previous token and the plain id are only tried with the current salt
-                        // and the current launcher version to keep the number of attempts small.
-                        saltLimit = 1;
-                    } else {
-                        saltLimit = versionIndex == 0 ? salts.size() : Math.min(salts.size(), 4);
-                    }
-                    for (int saltIndex = 0; saltIndex < saltLimit; saltIndex++) {
-                        String salt = salts.get(saltIndex);
-                        for (NetEaseClient.Endpoint server : servers) {
-                            try {
-                                authenticateOnce(target, serverHash, server, gameVersion, salt, version,
-                                        token, skip32);
-                                Logging.LOG.log(Level.INFO, "NetEase auth accepted: token#" + tokenIndex
-                                        + (skip32 ? " skip32" : " plain") + ", salt " + salt.substring(0, 6)
-                                        + "…, launcher " + version);
-                                return;
-                            } catch (AuthRejectedException e) {
-                                last = e;
-                                rejectCodes.add(e.code);
-                                // A rejection is a credential/salt/version mismatch shared by the cluster.
-                                break;
-                            } catch (Exception e) {
-                                last = e;
-                                networkError = true;
-                            }
+            Set<Integer> rejectCodes = new LinkedHashSet<>();
+            boolean networkError = false;
+            int versionLimit = tokenIndex == 0 ? versions.size() : 1;
+            for (int versionIndex = 0; versionIndex < versionLimit; versionIndex++) {
+                String version = versions.get(versionIndex);
+                int saltLimit;
+                if (tokenIndex > 0) {
+                    // Fallback credentials only get the current salt and latest launcher version.
+                    saltLimit = Math.min(2, salts.size());
+                } else {
+                    saltLimit = versionIndex == 0 ? salts.size() : Math.min(salts.size(), 4);
+                }
+                for (int saltIndex = 0; saltIndex < saltLimit; saltIndex++) {
+                    String salt = salts.get(saltIndex);
+                    for (NetEaseClient.Endpoint server : servers) {
+                        try {
+                            authenticateOnce(target, serverHash, server, gameVersion, salt, version,
+                                    token, true);
+                            Logging.LOG.log(Level.INFO, "NetEase auth accepted: token#" + tokenIndex
+                                    + " " + credential.label + ", salt " + salt.substring(0, 6)
+                                    + "…, launcher " + version);
+                            return;
+                        } catch (AuthRejectedException e) {
+                            last = e;
+                            rejectCodes.add(e.code);
+                            // A rejection is a credential/salt/version mismatch shared by the cluster.
+                            break;
+                        } catch (Exception e) {
+                            last = e;
+                            networkError = true;
                         }
                     }
                 }
-                Logging.LOG.log(Level.INFO, "NetEase auth: token#" + tokenIndex
-                        + (skip32 ? " skip32" : " plain") + " rejected, status=" + rejectCodes
-                        + (networkError ? ", network errors" : ""));
             }
+            Logging.LOG.log(Level.INFO, "NetEase auth: token#" + tokenIndex + " " + credential.label
+                    + " rejected, status=" + rejectCodes + (networkError ? ", network errors" : ""));
         }
         throw new IOException("网易进服认证失败", last);
+    }
+
+    private static void addCredential(List<Credential> credentials, String label, String token) {
+        if (token == null || token.isEmpty()) {
+            return;
+        }
+        for (Credential credential : credentials) {
+            if (credential.token.equals(token)) {
+                return;
+            }
+        }
+        credentials.add(new Credential(label, token));
+    }
+
+    private static boolean isHex32(String value) {
+        if (value == null || value.length() != 32) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if ((c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void addVersion(List<String> versions, String version) {

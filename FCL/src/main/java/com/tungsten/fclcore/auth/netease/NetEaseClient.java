@@ -57,17 +57,29 @@ public final class NetEaseClient {
         public final String accountName;
         public final String launcherVersion;
         public final String sauth;
+        /** Optional extra tokens from the login response, tried only as fallbacks. */
+        public final String accessToken;
+        public final String sead;
+        public final String mpayToken;
 
         public Session(String userId, String token, String accountName, String launcherVersion) {
-            this(userId, token, accountName, launcherVersion, "");
+            this(userId, token, accountName, launcherVersion, "", "", "", "");
         }
 
         public Session(String userId, String token, String accountName, String launcherVersion, String sauth) {
+            this(userId, token, accountName, launcherVersion, sauth, "", "", "");
+        }
+
+        public Session(String userId, String token, String accountName, String launcherVersion, String sauth,
+                       String accessToken, String sead, String mpayToken) {
             this.userId = userId;
             this.token = token;
             this.accountName = accountName == null ? "" : accountName;
             this.launcherVersion = launcherVersion;
             this.sauth = sauth == null ? "" : sauth;
+            this.accessToken = accessToken == null ? "" : accessToken;
+            this.sead = sead == null ? "" : sead;
+            this.mpayToken = mpayToken == null ? "" : mpayToken;
         }
     }
 
@@ -246,6 +258,23 @@ public final class NetEaseClient {
         JsonObject cookie = parseSauth(rawInput);
         String loginChannel = string(cookie, "login_channel", "netease");
         String appChannel = string(cookie, "app_channel", "netease");
+        if (string(cookie, "client_login_sn", "").isEmpty()) {
+            cookie.addProperty("client_login_sn", randomHex(16).toUpperCase(Locale.ROOT));
+        }
+        if (string(cookie, "udid", "").isEmpty()) {
+            cookie.addProperty("udid", "0000000000000000" + randomHex(8).toUpperCase(Locale.ROOT));
+        }
+        if (string(cookie, "mac_addr", "").isEmpty()) {
+            cookie.addProperty("mac_addr", randomMac());
+        }
+        if (string(cookie, "disk", "").isEmpty()) {
+            cookie.addProperty("disk", randomHex(8).toUpperCase(Locale.ROOT));
+        }
+        addCookieString(cookie, "gas_token", "");
+        addCookieString(cookie, "extra_channel", "");
+        addCookieString(cookie, "source_platform", "pc");
+        addCookieString(cookie, "ip", "");
+        addCookieString(cookie, "get_access_token", "1");
         if (!"netease".equals(loginChannel)) {
             uniSauth(cookie, launcherVersion);
         }
@@ -265,16 +294,26 @@ public final class NetEaseClient {
         String udid = string(cookie, "udid", "");
         JsonObject device = new JsonObject();
         device.addProperty("os_name", "windows");
-        device.addProperty("os_ver", "Microsoft Windows 10");
-        device.addProperty("mac_addr", "");
+        device.addProperty("os_ver", "Microsoft Windows 11 Pro");
+        device.addProperty("mac_addr", string(cookie, "mac_addr", randomMac()));
         device.addProperty("udid", udid);
         device.addProperty("app_ver", launcherVersion);
         device.addProperty("sdk_ver", "");
         device.addProperty("network", "");
-        device.addProperty("disk", NetEaseCrypto.randomAscii(4).toUpperCase());
+        device.addProperty("disk", string(cookie, "disk", randomHex(8).toUpperCase(Locale.ROOT)));
         device.addProperty("is64bit", "1");
+        device.addProperty("video_card1", "Microsoft Hyper-V Video");
+        device.addProperty("video_card2", "Microsoft Remote Display Adapter");
+        device.addProperty("video_card3", "");
+        device.addProperty("video_card4", "");
         device.addProperty("launcher_type", "PC_java");
         device.addProperty("pay_channel", appChannel);
+        device.addProperty("dotnet_ver", "4.8.0");
+        device.addProperty("cpu_type", "Intel(R) Core(TM) i9-14900KF");
+        device.addProperty("ram_size", "8589934592");
+        device.addProperty("device_width", "1920");
+        device.addProperty("device_height", "1080");
+        device.addProperty("os_detail", "10.0.22621");
 
         JsonObject version = new JsonObject();
         version.addProperty("version", launcherVersion);
@@ -303,13 +342,25 @@ public final class NetEaseClient {
             throw new IOException("网易登录响应缺少 entity_id/token");
         }
         String account = string(user, "account", "");
-        Session session = new Session(userId, token, account, launcherVersion, cookie.toString());
+        String sead = string(user, "sead", "");
+        String accessToken = string(user, "access_token", "");
+        String mpayToken = string(cookie, "sessionid", "");
+        Logging.LOG.log(Level.INFO, "NetEase auth-otp: token=" + token.length() + " sead=" + sead.length()
+                + " access_token=" + accessToken.length() + " mpay=" + mpayToken.length()
+                + " entity_fields=" + user.keySet());
+        Session session = new Session(userId, token, account, launcherVersion, inner, accessToken, sead, mpayToken);
         try {
             interconnLoginStart(session);
         } catch (Exception ignored) {
             // The login-start notification is not required for a local proxy session.
         }
         return session;
+    }
+
+    private static void addCookieString(JsonObject cookie, String name, String value) {
+        if (!cookie.has(name)) {
+            cookie.addProperty(name, value);
+        }
     }
 
     /**
@@ -347,7 +398,7 @@ public final class NetEaseClient {
             Logging.LOG.log(Level.INFO, "NetEase login token refreshed");
         }
         return new Session(session.userId, newToken, session.accountName, session.launcherVersion,
-                session.sauth);
+                session.sauth, session.accessToken, session.sead, session.mpayToken);
     }
 
     /** Logs in with a NetEase phone number or e-mail and password, then runs the normal X19 login. */
@@ -415,6 +466,8 @@ public final class NetEaseClient {
         cookie.addProperty("userid", "null");
         cookie.addProperty("udid", NetEaseCrypto.randomAscii(16));
         cookie.addProperty("deviceid", device.id);
+        cookie.addProperty("mac_addr", randomMac());
+        cookie.addProperty("disk", randomHex(8).toUpperCase(Locale.ROOT));
         cookie.addProperty("client_login_sn", NetEaseCrypto.randomAscii(16));
         return loginWithSauth(cookie.toString());
     }
@@ -595,6 +648,15 @@ public final class NetEaseClient {
                 builder.append(':');
             }
             builder.append(String.format(Locale.ROOT, "%02X", bytes[i] & 0xFF));
+        }
+        return builder.toString();
+    }
+
+    private static String randomHex(int length) {
+        String alphabet = "0123456789ABCDEF";
+        StringBuilder builder = new StringBuilder(length);
+        for (int i = 0; i < length; i++) {
+            builder.append(alphabet.charAt(SECURE_RANDOM.nextInt(alphabet.length())));
         }
         return builder.toString();
     }
@@ -794,9 +856,17 @@ public final class NetEaseClient {
         JsonArray itemList = new JsonArray();
         itemList.add("10000");
         body.add("item_list", itemList);
-        checkSuccess(postSigned(CORE, "/interconn/web/game-play-v2/start", body.toString(), session),
-                "启动游戏会话");
-        Logging.LOG.log(Level.INFO, "NetEase game session started: " + serverId);
+        JsonObject response = postSigned(CORE, "/interconn/web/game-play-v2/start", body.toString(), session);
+        checkSuccess(response, "启动游戏会话");
+        JsonElement entityElement = response.get("entity");
+        if (entityElement != null && entityElement.isJsonObject()) {
+            JsonObject entity = entityElement.getAsJsonObject();
+            Logging.LOG.log(Level.INFO, "NetEase game session started: " + serverId
+                    + ", is_anti_addiction=" + entity.get("is_anti_addiction")
+                    + ", anti_addiction_info=" + entity.get("anti_addiction_info"));
+        } else {
+            Logging.LOG.log(Level.INFO, "NetEase game session started: " + serverId);
+        }
     }
 
     private static JsonObject postSigned(String base, String path, String body, Session session) throws IOException {

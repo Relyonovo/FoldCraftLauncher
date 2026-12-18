@@ -8,7 +8,9 @@ import com.tungsten.fclcore.util.gson.UUIDTypeAdapter;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -21,6 +23,7 @@ public final class NetEaseAccount extends Account {
 
     private NetEaseClient.Session session;
     private long lastRefreshTime;
+    private String alternateToken = "";
     private final Object loginLock = new Object();
     private final String serverId;
     private final String serverName;
@@ -86,7 +89,6 @@ public final class NetEaseAccount extends Account {
             String address;
             synchronized (loginLock) {
                 long now = System.currentTimeMillis();
-                String alternateToken = "";
                 if (lastRefreshTime == 0 || now - lastRefreshTime > REFRESH_INTERVAL_MILLIS) {
                     NetEaseClient.Session previous = session;
                     NetEaseClient.Session updated = null;
@@ -99,7 +101,9 @@ public final class NetEaseAccount extends Account {
                             NetEaseClient.Session fresh = NetEaseClient.loginWithSauth(previous.sauth);
                             if (fresh.userId.equals(previous.userId)) {
                                 updated = fresh;
-                                Logging.LOG.log(Level.INFO, "NetEase session refreshed from Sauth");
+                                Logging.LOG.log(Level.INFO, "NetEase session refreshed from Sauth (token "
+                                        + fresh.token.length() + " chars, changed="
+                                        + !fresh.token.equals(previous.token) + ")");
                             } else {
                                 Logging.LOG.log(Level.WARNING, "NetEase Sauth login returned a different account");
                             }
@@ -137,7 +141,8 @@ public final class NetEaseAccount extends Account {
                     }
                 }
                 address = NetEaseProxy.get().start(new NetEaseProxy.Target(
-                        session.userId, session.token, alternateToken, session.launcherVersion, serverId,
+                        session.userId, session.token, alternateToken, extraCredentials(session),
+                        isHex32(session.sead) ? session.sead : "", session.launcherVersion, serverId,
                         serverName, serverHost, serverPort, roleName, "{\"mods\":[]}"));
             }
             return new NetEaseAuthInfo(roleName, uuid, UUIDTypeAdapter.fromUUID(UUID.randomUUID()),
@@ -147,6 +152,48 @@ public final class NetEaseAccount extends Account {
         } catch (IOException | RuntimeException e) {
             throw new AuthenticationException("Unable to start the NetEase proxy", e);
         }
+    }
+
+    private static List<NetEaseProxy.Credential> extraCredentials(NetEaseClient.Session session) {
+        List<NetEaseProxy.Credential> result = new ArrayList<>();
+        addExtraCredential(result, "access", session.accessToken);
+        addExtraCredential(result, "sead", session.sead);
+        addExtraCredential(result, "mpay", session.mpayToken);
+        return result;
+    }
+
+    private static void addExtraCredential(List<NetEaseProxy.Credential> result, String label, String token) {
+        if (isUsableToken(token)) {
+            result.add(new NetEaseProxy.Credential(label, token));
+        }
+    }
+
+    private static boolean isUsableToken(String token) {
+        if (token == null) {
+            return false;
+        }
+        if (token.length() == 16) {
+            for (int i = 0; i < token.length(); i++) {
+                if (token.charAt(i) > 0x7F) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return isHex32(token);
+    }
+
+    private static boolean isHex32(String value) {
+        if (value == null || value.length() != 32) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if ((c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private NetEaseClient.Session restoreSession() throws IOException {

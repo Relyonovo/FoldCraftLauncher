@@ -778,10 +778,15 @@ public final class NetEaseClient {
     }
 
     public static void interconnLoginStart(Session session) throws IOException {
-        postSigned(CORE, "/interconn/web/game-play-v2/login-start", "{\"strict_mode\":true}", session);
+        checkSuccess(postSigned(CORE, "/interconn/web/game-play-v2/login-start",
+                "{\"strict_mode\":true}", session), "登录状态");
     }
 
     public static void interconnGameStart(Session session, String serverId) throws IOException {
+        // The wrapper starts a new game session for every join: login-start, then start.
+        // Calling only start after a token refresh makes the auth server reject the game
+        // handshake even though the token itself is valid.
+        interconnLoginStart(session);
         JsonObject body = new JsonObject();
         body.addProperty("game_id", serverId);
         body.addProperty("game_type", "2");
@@ -789,7 +794,9 @@ public final class NetEaseClient {
         JsonArray itemList = new JsonArray();
         itemList.add("10000");
         body.add("item_list", itemList);
-        postSigned(CORE, "/interconn/web/game-play-v2/start", body.toString(), session);
+        checkSuccess(postSigned(CORE, "/interconn/web/game-play-v2/start", body.toString(), session),
+                "启动游戏会话");
+        Logging.LOG.log(Level.INFO, "NetEase game session started: " + serverId);
     }
 
     private static JsonObject postSigned(String base, String path, String body, Session session) throws IOException {
@@ -878,7 +885,13 @@ public final class NetEaseClient {
     private static void checkSuccess(JsonObject response, String action) throws IOException {
         JsonElement code = response.get("code");
         if (code != null && intValue(code, 0) != 0) {
-            String message = string(response, "message", "未知错误");
+            String message = string(response, "message", "");
+            if (message.isEmpty()) {
+                message = string(response, "msg", "");
+            }
+            if (message.isEmpty()) {
+                message = response.toString();
+            }
             throw new IOException("网易接口返回错误（" + action + "）：" + message);
         }
     }

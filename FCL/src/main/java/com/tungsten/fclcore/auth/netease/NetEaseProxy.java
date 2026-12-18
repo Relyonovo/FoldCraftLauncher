@@ -201,13 +201,9 @@ public final class NetEaseProxy {
             RANDOM.nextBytes(secretKey);
             String serverHash = NetEaseCrypto.minecraftServerHash(serverId, secretKey, publicKey);
 
-            try {
-                NetEaseClient.interconnGameStart(
-                        new NetEaseClient.Session(target.userId, target.token, "", target.launcherVersion),
-                        target.serverId);
-            } catch (Exception e) {
-                Logging.LOG.log(Level.WARNING, "NetEase interconn game-start failed", e);
-            }
+            NetEaseClient.interconnGameStart(
+                    new NetEaseClient.Session(target.userId, target.token, "", target.launcherVersion),
+                    target.serverId);
             String crcSalt = authenticate(target, serverHash, gameVersion);
 
             Cipher rsa = Cipher.getInstance("RSA/ECB/PKCS1Padding");

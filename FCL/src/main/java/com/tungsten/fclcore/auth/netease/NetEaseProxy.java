@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.SecureRandom;
 import java.security.spec.X509EncodedKeySpec;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.logging.Level;
@@ -270,39 +271,74 @@ public final class NetEaseProxy {
 
     /**
      * Authenticates against the NetEase authserver list. A rejected handshake (status 17) can mean
-     * a stale launcher CRC salt, so the known salts are tried in turn. The salt that succeeds must
-     * also be used for the join body.
+     * a stale launcher CRC salt or a launcher version that no longer matches the salt. The current
+     * salt is fetched at runtime, then known salts and older launcher versions are tried. The salt
+     * and version that succeed are also used for the join body in the same attempt.
      */
     private String authenticate(Target target, String serverHash, String gameVersion) throws IOException {
         List<NetEaseClient.Endpoint> servers = NetEaseClient.fetchAuthServers();
         if (servers.isEmpty()) {
             throw new IOException("未找到网易认证服务器");
         }
+        String remoteSalt = NetEaseClient.fetchCrcSalt();
+        List<String> salts = new ArrayList<>();
+        if (remoteSalt != null) {
+            salts.add(remoteSalt);
+        }
+        for (String salt : NetEaseCrypto.CRC_SALT_CANDIDATES) {
+            if (!salts.contains(salt)) {
+                salts.add(salt);
+            }
+        }
+        List<String> versions = new ArrayList<>();
+        addVersion(versions, NetEaseClient.latestLauncherVersion());
+        addVersion(versions, target.launcherVersion);
+        addVersion(versions, "1.15.36.26143");
+        addVersion(versions, "1.15.34.21425");
+        addVersion(versions, "1.15.30.18895");
+        addVersion(versions, "1.15.29.18667");
+        addVersion(versions, "1.15.28.11160");
+        Logging.LOG.log(Level.INFO, "NetEase auth: " + salts.size() + " salt(s), " + versions.size()
+                + " launcher version(s), salt source=" + (remoteSalt == null ? "built-in" : "api"));
+
         Exception last = null;
-        for (String crcSalt : NetEaseCrypto.CRC_SALT_CANDIDATES) {
+        for (int versionIndex = 0; versionIndex < versions.size(); versionIndex++) {
+            String version = versions.get(versionIndex);
+            int saltLimit = versionIndex == 0 ? salts.size() : Math.min(salts.size(), 4);
             boolean rejected = false;
-            for (NetEaseClient.Endpoint server : servers) {
-                try {
-                    authenticateOnce(target, serverHash, server, gameVersion, crcSalt);
-                    return crcSalt;
-                } catch (AuthRejectedException e) {
-                    last = e;
-                    if (e.code == 17) {
+            for (int saltIndex = 0; saltIndex < saltLimit; saltIndex++) {
+                String salt = salts.get(saltIndex);
+                for (NetEaseClient.Endpoint server : servers) {
+                    try {
+                        authenticateOnce(target, serverHash, server, gameVersion, salt, version);
+                        Logging.LOG.log(Level.INFO, "NetEase auth accepted: salt " + salt.substring(0, 6)
+                                + "…, launcher " + version);
+                        return salt;
+                    } catch (AuthRejectedException e) {
+                        last = e;
                         rejected = true;
+                        // A rejection is a credential/salt/version mismatch shared by the auth cluster.
+                        break;
+                    } catch (Exception e) {
+                        last = e;
                     }
-                } catch (Exception e) {
-                    last = e;
                 }
             }
-            if (rejected && !crcSalt.equals(NetEaseCrypto.CRC_SALT_CANDIDATES[NetEaseCrypto.CRC_SALT_CANDIDATES.length - 1])) {
-                Logging.LOG.log(Level.INFO, "NetEase auth salt rejected, trying fallback");
+            if (versionIndex == 0 && rejected && versions.size() > 1) {
+                Logging.LOG.log(Level.INFO, "NetEase auth rejected, trying older launcher versions");
             }
         }
         throw new IOException("网易进服认证失败", last);
     }
 
+    private static void addVersion(List<String> versions, String version) {
+        if (version != null && !version.isEmpty() && !versions.contains(version)) {
+            versions.add(version);
+        }
+    }
+
     private void authenticateOnce(Target target, String serverHash, NetEaseClient.Endpoint server,
-                                 String gameVersion, String crcSalt) throws IOException {
+                                 String gameVersion, String crcSalt, String launcherVersion) throws IOException {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(server.host, server.port), 10000);
             socket.setSoTimeout(30000);
@@ -316,7 +352,7 @@ public final class NetEaseProxy {
             byte[] remoteKey = Arrays.copyOf(context, 16);
             output.write(NetEaseCrypto.authHandshake(
                     Integer.parseInt(target.userId), target.token, context, gameVersion,
-                    target.launcherVersion, crcSalt));
+                    launcherVersion, crcSalt));
             output.flush();
             byte[] status = readLeFrame(input);
             if (status.length == 0) {
@@ -330,7 +366,7 @@ public final class NetEaseProxy {
             NetEaseCrypto.ChaChaCipher decrypt = NetEaseCrypto.authCipher(target.token, remoteKey, false);
             byte[] body = NetEaseCrypto.authBody(serverHash, Long.parseLong(target.serverId),
                     gameVersion, target.modInfo, Integer.parseInt(target.userId), remoteKey,
-                    target.launcherVersion, crcSalt);
+                    launcherVersion, crcSalt);
             output.write(NetEaseCrypto.chachaPack(encrypt, (byte) 9, body));
             output.flush();
             byte[] response = readLeFrame(input);

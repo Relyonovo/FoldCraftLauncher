@@ -27,13 +27,21 @@ public final class NetEaseCrypto {
     public static final String CHANNEL = "netease";
     public static final String DEFAULT_CRC_SALT = "2AFA3B6116260DE4300577E013EAC757";
     /**
-     * Known launcher CRC salts. The newest observed salt is tried first; the older ones are kept
-     * as fallbacks while NetEase rolls its launcher version during an update window.
+     * Known launcher CRC salts. NetEase rotates this value with launcher updates, so the current
+     * value is fetched at runtime; these entries are only fallbacks when the salt endpoint is
+     * unavailable. The newest observed value comes first.
      */
     public static final String[] CRC_SALT_CANDIDATES = {
+            "974AF03F5C8F8F97D5E56FD90314076D",
+            "694063DD76E4A3281CE17DA66100C014",
+            "E77652A5A6FE19810998B02347F2D805",
+            "54BB806A61CC561CDC3596E917E0032E",
             "2AFA3B6116260DE4300577E013EAC757",
+            "22AC4B0143EFFC80F2905B267D4D84D3",
             "18A43EEE9CA5A69277FCA28B984B8427",
-            "22AC4B0143EFFC80F2905B267D4D84D3"
+            "EFD76BB364D9C8BD90767B6F51F574F3",
+            "85CFCD08EEF5623718341B35BAA06813",
+            "6682E0F553668A406E16A99B6D76E283"
     };
 
     private static final String TOKEN_SALT = "0eGsBkhl";

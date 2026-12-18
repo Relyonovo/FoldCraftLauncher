@@ -38,6 +38,7 @@ public final class NetEaseClient {
     private static final String MGB_SDK = "https://mgbsdk.matrix.netease.com";
     private static final String PATCH_LIST = "https://x19.update.netease.com/pl/x19_java_patchlist";
     private static final String AUTH_SERVERS = "https://x19.update.netease.com/authserver.list";
+    private static final String CRC_SALT_URL = "http://191.40.41.220/api/crc_salt.txt";
     private static final String SERVICE = "https://service.mkey.163.com";
     private static final String MPAY_PROJECT = "aecfrxodyqaaaajp-g-x19";
     private static final String OPT_FIELDS = "nickname,avatar,realname_status,mobile_bind_status,mask_related_mobile,related_login_status";
@@ -153,6 +154,68 @@ public final class NetEaseClient {
             cachedLauncherVersion = FALLBACK_LAUNCHER_VERSION;
             return cachedLauncherVersion;
         }
+    }
+
+    /**
+     * Fetches the launcher CRC salt that is currently accepted by the game auth servers. NetEase
+     * rotates the salt with launcher updates, so it cannot be a compile-time constant. Returns
+     * null when the endpoint is unavailable or returns an unexpected value; the proxy then falls
+     * back to the static list in {@link NetEaseCrypto#CRC_SALT_CANDIDATES}.
+     */
+    public static String fetchCrcSalt() {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(CRC_SALT_URL).openConnection();
+            connection.setConnectTimeout(6000);
+            connection.setReadTimeout(6000);
+            connection.setRequestProperty("User-Agent", "WPFLauncher/" + latestLauncherVersion());
+            int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) {
+                return null;
+            }
+            try (InputStream input = connection.getInputStream()) {
+                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                byte[] chunk = new byte[512];
+                int count;
+                while ((count = input.read(chunk)) != -1) {
+                    buffer.write(chunk, 0, count);
+                    if (buffer.size() > 4096) {
+                        return null;
+                    }
+                }
+                String text = new String(buffer.toByteArray(), StandardCharsets.UTF_8).trim();
+                if (text.startsWith("{")) {
+                    JsonObject json = JsonParser.parseString(text).getAsJsonObject();
+                    text = string(json, "salt", string(json, "crcSalt", ""));
+                }
+                if (!isHex32(text)) {
+                    return null;
+                }
+                String salt = text.toUpperCase(Locale.ROOT);
+                Logging.LOG.log(Level.INFO, "NetEase salt fetched: " + salt.substring(0, 8) + "…");
+                return salt;
+            }
+        } catch (Exception e) {
+            Logging.LOG.log(Level.INFO, "NetEase salt endpoint unavailable: " + e.getMessage());
+            return null;
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
+        }
+    }
+
+    private static boolean isHex32(String value) {
+        if (value == null || value.length() != 32) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static Session loginWithSauth(String rawInput) throws IOException {

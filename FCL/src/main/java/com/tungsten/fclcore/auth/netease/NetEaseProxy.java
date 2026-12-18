@@ -207,7 +207,7 @@ public final class NetEaseProxy {
             } catch (Exception e) {
                 Logging.LOG.log(Level.WARNING, "NetEase interconn game-start failed", e);
             }
-            authenticate(target, serverHash, gameVersion);
+            String crcSalt = authenticate(target, serverHash, gameVersion);
 
             Cipher rsa = Cipher.getInstance("RSA/ECB/PKCS1Padding");
             rsa.init(Cipher.ENCRYPT_MODE, KeyFactory.getInstance("RSA")
@@ -268,25 +268,41 @@ public final class NetEaseProxy {
         }
     }
 
-    private void authenticate(Target target, String serverHash, String gameVersion) throws IOException {
+    /**
+     * Authenticates against the NetEase authserver list. A rejected handshake (status 17) can mean
+     * a stale launcher CRC salt, so the known salts are tried in turn. The salt that succeeds must
+     * also be used for the join body.
+     */
+    private String authenticate(Target target, String serverHash, String gameVersion) throws IOException {
         List<NetEaseClient.Endpoint> servers = NetEaseClient.fetchAuthServers();
         if (servers.isEmpty()) {
             throw new IOException("未找到网易认证服务器");
         }
         Exception last = null;
-        for (NetEaseClient.Endpoint server : servers) {
-            try {
-                authenticateOnce(target, serverHash, server, gameVersion);
-                return;
-            } catch (Exception e) {
-                last = e;
+        for (String crcSalt : NetEaseCrypto.CRC_SALT_CANDIDATES) {
+            boolean rejected = false;
+            for (NetEaseClient.Endpoint server : servers) {
+                try {
+                    authenticateOnce(target, serverHash, server, gameVersion, crcSalt);
+                    return crcSalt;
+                } catch (AuthRejectedException e) {
+                    last = e;
+                    if (e.code == 17) {
+                        rejected = true;
+                    }
+                } catch (Exception e) {
+                    last = e;
+                }
+            }
+            if (rejected && !crcSalt.equals(NetEaseCrypto.CRC_SALT_CANDIDATES[NetEaseCrypto.CRC_SALT_CANDIDATES.length - 1])) {
+                Logging.LOG.log(Level.INFO, "NetEase auth salt rejected, trying fallback");
             }
         }
         throw new IOException("网易进服认证失败", last);
     }
 
     private void authenticateOnce(Target target, String serverHash, NetEaseClient.Endpoint server,
-                                 String gameVersion) throws IOException {
+                                 String gameVersion, String crcSalt) throws IOException {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(server.host, server.port), 10000);
             socket.setSoTimeout(30000);
@@ -300,22 +316,34 @@ public final class NetEaseProxy {
             byte[] remoteKey = Arrays.copyOf(context, 16);
             output.write(NetEaseCrypto.authHandshake(
                     Integer.parseInt(target.userId), target.token, context, gameVersion,
-                    target.launcherVersion, NetEaseCrypto.DEFAULT_CRC_SALT));
+                    target.launcherVersion, crcSalt));
             output.flush();
             byte[] status = readLeFrame(input);
-            if (status.length == 0 || status[0] != 0) {
-                throw new IOException("网易认证握手被拒绝" + (status.length == 0 ? "" : "（" + (status[0] & 0xFF) + "）"));
+            if (status.length == 0) {
+                throw new IOException("网易认证握手被拒绝（空状态）");
+            }
+            if (status[0] != 0) {
+                throw new AuthRejectedException(status[0] & 0xFF);
             }
 
             NetEaseCrypto.ChaChaCipher encrypt = NetEaseCrypto.authCipher(target.token, remoteKey, true);
             NetEaseCrypto.ChaChaCipher decrypt = NetEaseCrypto.authCipher(target.token, remoteKey, false);
             byte[] body = NetEaseCrypto.authBody(serverHash, Long.parseLong(target.serverId),
                     gameVersion, target.modInfo, Integer.parseInt(target.userId), remoteKey,
-                    target.launcherVersion, NetEaseCrypto.DEFAULT_CRC_SALT);
+                    target.launcherVersion, crcSalt);
             output.write(NetEaseCrypto.chachaPack(encrypt, (byte) 9, body));
             output.flush();
             byte[] response = readLeFrame(input);
             NetEaseCrypto.chachaUnpack(decrypt, response);
+        }
+    }
+
+    private static final class AuthRejectedException extends IOException {
+        final int code;
+
+        AuthRejectedException(int code) {
+            super("网易认证握手被拒绝（" + code + "）");
+            this.code = code;
         }
     }
 

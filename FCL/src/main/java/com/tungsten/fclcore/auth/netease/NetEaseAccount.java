@@ -3,6 +3,7 @@ package com.tungsten.fclcore.auth.netease;
 import com.tungsten.fclcore.auth.Account;
 import com.tungsten.fclcore.auth.AuthInfo;
 import com.tungsten.fclcore.auth.AuthenticationException;
+import com.tungsten.fclcore.util.Logging;
 import com.tungsten.fclcore.util.gson.UUIDTypeAdapter;
 
 import java.io.IOException;
@@ -11,11 +12,16 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.logging.Level;
 
 /** An X19 account bound to one server and one character for the Java 1.8.9 proxy flow. */
 public final class NetEaseAccount extends Account {
 
-    private final NetEaseClient.Session session;
+    private static final long REFRESH_INTERVAL_MILLIS = 30L * 60L * 1000L;
+
+    private NetEaseClient.Session session;
+    private long lastRefreshTime;
+    private final Object loginLock = new Object();
     private final String serverId;
     private final String serverName;
     private final String serverHost;
@@ -77,9 +83,25 @@ public final class NetEaseAccount extends Account {
     @Override
     public AuthInfo logIn() throws AuthenticationException {
         try {
-            String address = NetEaseProxy.get().start(new NetEaseProxy.Target(
-                    session.userId, session.token, session.launcherVersion, serverId, serverName,
-                    serverHost, serverPort, roleName, "{\"mods\":[]}"));
+            String address;
+            synchronized (loginLock) {
+                long now = System.currentTimeMillis();
+                if (lastRefreshTime == 0 || now - lastRefreshTime > REFRESH_INTERVAL_MILLIS) {
+                    try {
+                        NetEaseClient.Session refreshed = NetEaseClient.refreshSession(session);
+                        if (!refreshed.token.equals(session.token)) {
+                            session = refreshed;
+                            invalidate();
+                        }
+                        lastRefreshTime = now;
+                    } catch (Exception e) {
+                        Logging.LOG.log(Level.WARNING, "NetEase token refresh failed", e);
+                    }
+                }
+                address = NetEaseProxy.get().start(new NetEaseProxy.Target(
+                        session.userId, session.token, session.launcherVersion, serverId, serverName,
+                        serverHost, serverPort, roleName, "{\"mods\":[]}"));
+            }
             return new NetEaseAuthInfo(roleName, uuid, UUIDTypeAdapter.fromUUID(UUID.randomUUID()),
                     AuthInfo.USER_TYPE_MSA, "{}", address);
         } catch (IOException | RuntimeException e) {

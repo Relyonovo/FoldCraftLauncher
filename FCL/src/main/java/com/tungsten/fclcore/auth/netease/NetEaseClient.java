@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.tungsten.fclcore.util.Logging;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -25,6 +26,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -222,6 +224,39 @@ public final class NetEaseClient {
             // The login-start notification is not required for a local proxy session.
         }
         return session;
+    }
+
+    /**
+     * Refreshes the stored X19 login token. The wrapper keeps sessions alive by calling
+     * /authentication/update periodically; game authentication rejects a token that has been
+     * left stale. The request body is encrypted, while the user-token signature is computed
+     * over the plaintext JSON (as in the official client).
+     */
+    public static Session refreshSession(Session session) throws IOException {
+        JsonObject request = new JsonObject();
+        request.addProperty("entity_id", session.userId);
+        request.addProperty("is_register", true);
+        String plainBody = request.toString();
+        String[] token = NetEaseCrypto.dynamicTokenHeaders("/authentication/update", plainBody,
+                session.userId, session.token);
+        Map<String, String> headers = new HashMap<>();
+        headers.put("user-id", token[0]);
+        headers.put("user-token", token[1]);
+        byte[] encrypted = NetEaseCrypto.httpEncrypt(plainBody.getBytes(StandardCharsets.UTF_8));
+        byte[] responseBytes = postBytes(CORE, "/authentication/update", encrypted,
+                session.launcherVersion, headers, "application/json; charset=utf-8");
+        JsonObject response = JsonParser.parseString(
+                new String(NetEaseCrypto.httpDecrypt(responseBytes), StandardCharsets.UTF_8)).getAsJsonObject();
+        checkSuccess(response, "续期登录");
+        JsonObject entity = requireObject(response, "entity");
+        String newToken = string(entity, "token", "");
+        if (newToken.length() != 16) {
+            throw new IOException("网易续期响应 token 长度异常");
+        }
+        if (!newToken.equals(session.token)) {
+            Logging.LOG.log(Level.INFO, "NetEase login token refreshed");
+        }
+        return new Session(session.userId, newToken, session.accountName, session.launcherVersion);
     }
 
     /** Logs in with a NetEase phone number or e-mail and password, then runs the normal X19 login. */

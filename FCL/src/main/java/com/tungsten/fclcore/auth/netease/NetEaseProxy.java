@@ -361,21 +361,12 @@ public final class NetEaseProxy {
         for (int tokenIndex = 0; tokenIndex < tokens.size(); tokenIndex++) {
             Credential credential = tokens.get(tokenIndex);
             String token = credential.token;
-            boolean sessionStarted = false;
-            try {
-                NetEaseClient.interconnGameStart(
-                        new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
-                        target.serverId);
-                sessionStarted = true;
-                Logging.LOG.log(Level.INFO, "NetEase game session started (token#" + tokenIndex
-                        + " " + credential.label + ")");
-            } catch (Exception e) {
-                last = e;
-                Logging.LOG.log(Level.WARNING, "NetEase game session failed (token#" + tokenIndex
-                        + " " + credential.label + "): " + e.getMessage());
-                if (tokenIndex == 0) {
-                    continue;
-                }
+            boolean sessionStarted = true;
+            if (tokenIndex == 0) {
+                // The working probe and the WtfNel flow skip /game-play-v2/start and only use
+                // the login-start token. Calling /start before the Yggdrasil handshake
+                // consistently leads to status 17, so skip it here.
+                Logging.LOG.log(Level.INFO, "NetEase game session start skipped; using login-start token");
             }
             if (sessionStarted && !modsLoaded) {
                 modsLoaded = true;
@@ -386,18 +377,6 @@ public final class NetEaseProxy {
                 } catch (Exception e) {
                     Logging.LOG.log(Level.WARNING, "NetEase mods fetch failed, using "
                             + target.modInfo.length() + " char fallback: " + e.getMessage());
-                }
-            }
-            if (tokenIndex == 0 && sessionStarted) {
-                // The game session start rotates the Yggdrasil token on the server side.
-                // Probe evidence: the same token's init bytes are identical to the working
-                // reference probe, but the server returns 17 when the handshake runs right
-                // after /game-play-v2/start; the same probe succeeds a few seconds later.
-                // Give that token propagation time before the handshake.
-                try {
-                    Thread.sleep(6000L);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
                 }
             }
             Set<Integer> rejectCodes = new LinkedHashSet<>();
@@ -426,38 +405,6 @@ public final class NetEaseProxy {
                             last = e;
                             rejectCodes.add(e.code);
                             // A rejection is a credential/salt/version mismatch shared by the cluster.
-                            break;
-                        } catch (Exception e) {
-                            last = e;
-                            networkError = true;
-                        }
-                    }
-                }
-            }
-            if (tokenIndex == 0 && sessionStarted) {
-                // The server keeps rejecting the freshly settled token for a few more seconds.
-                // Retry the known-good primary pair (remote salt + newest launcher version)
-                // until the game-session token has finished rotating.
-                String version = versions.get(0);
-                String salt = salts.get(0);
-                for (int retry = 0; retry < 6; retry++) {
-                    try {
-                        Thread.sleep(3000L);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                    for (NetEaseClient.Endpoint server : servers) {
-                        try {
-                            authenticateOnce(target, serverHash, server, gameVersion, salt, version,
-                                    token, true, target.userId, modInfo);
-                            Logging.LOG.log(Level.INFO, "NetEase auth accepted after wait: token#"
-                                    + tokenIndex + " " + credential.label + ", retry " + (retry + 1)
-                                    + ", salt " + salt.substring(0, 6) + "…, launcher " + version);
-                            return;
-                        } catch (AuthRejectedException e) {
-                            last = e;
-                            rejectCodes.add(e.code);
                             break;
                         } catch (Exception e) {
                             last = e;

@@ -18,7 +18,6 @@ import java.security.SecureRandom;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -42,7 +41,6 @@ public final class NetEaseProxy {
     private static final String EMPTY_MODS = "{\"mods\":[]}";
 
     private ServerSocket listener;
-    private volatile boolean authDebugLogged;
     private Target currentTarget;
     private int currentPort;
 
@@ -390,6 +388,18 @@ public final class NetEaseProxy {
                             + target.modInfo.length() + " char fallback: " + e.getMessage());
                 }
             }
+            if (tokenIndex == 0 && sessionStarted) {
+                // The game session start rotates the Yggdrasil token on the server side.
+                // Probe evidence: the same token's init bytes are identical to the working
+                // reference probe, but the server returns 17 when the handshake runs right
+                // after /game-play-v2/start; the same probe succeeds a few seconds later.
+                // Give that token propagation time before the handshake.
+                try {
+                    Thread.sleep(6000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             Set<Integer> rejectCodes = new LinkedHashSet<>();
             boolean networkError = false;
             int versionLimit = tokenIndex == 0 ? versions.size() : 1;
@@ -514,16 +524,6 @@ public final class NetEaseProxy {
             byte[] init = NetEaseCrypto.authHandshake(
                     Integer.parseInt(rawUserId), token, context, gameVersion,
                     launcherVersion, crcSalt, skip32);
-            if (!authDebugLogged) {
-                authDebugLogged = true;
-                Logging.LOG.log(Level.INFO, "NetEase auth debug: userId=" + rawUserId
-                        + " authId=" + NetEaseCrypto.skip32AuthId(Integer.parseInt(rawUserId))
-                        + " skip32=" + skip32 + " tokenMd5=" + NetEaseCrypto.md5Hex(token)
-                        + " version=" + launcherVersion + " salt=" + crcSalt
-                        + " gameVersion=" + gameVersion
-                        + " context=" + Base64.getEncoder().encodeToString(context)
-                        + " init=" + Base64.getEncoder().encodeToString(init));
-            }
             output.write(init);
             output.flush();
             byte[] status = readLeFrame(input);

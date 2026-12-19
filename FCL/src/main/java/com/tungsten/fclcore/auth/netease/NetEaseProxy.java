@@ -245,7 +245,8 @@ public final class NetEaseProxy {
             byte[] verifyToken = protocol == 5 ? encryption.readShortBytes() : encryption.readByteArray();
             byte[] secretKey = new byte[16];
             RANDOM.nextBytes(secretKey);
-            authenticate(target, serverId, gameVersion);
+            String serverHash = NetEaseCrypto.minecraftServerHash(serverId, secretKey, publicKey);
+            authenticate(target, serverHash, gameVersion);
 
             Cipher rsa = Cipher.getInstance("RSA/ECB/PKCS1Padding");
             rsa.init(Cipher.ENCRYPT_MODE, KeyFactory.getInstance("RSA")

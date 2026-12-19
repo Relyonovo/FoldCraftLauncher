@@ -364,6 +364,12 @@ public final class NetEaseClient {
         Logging.LOG.log(Level.INFO, "NetEase auth-otp: entity_id=" + userId + " aid=" + authAid
                 + " sdkuid=" + sdkUid + " is_register=" + scalar(user.get("is_register"), "")
                 + " verify_status=" + scalar(user.get("verify_status"), "")
+                + " hasMessage=" + scalar(user.get("hasMessage"), "")
+                + " hasGmail=" + scalar(user.get("hasGmail"), "")
+                + " env=" + scalar(user.get("env"), "")
+                + " min_engine=" + scalar(user.get("min_engine_version"), "")
+                + " min_patch=" + scalar(user.get("min_patch_version"), "")
+                + " autopatch_len=" + (user.get("autopatch") == null ? 0 : user.get("autopatch").toString().length())
                 + " token=" + token.length() + " sead=" + sead.length()
                 + " access_token=" + accessToken.length() + " mpay=" + mpayToken.length()
                 + " entity_fields=" + user.keySet());
@@ -841,6 +847,77 @@ public final class NetEaseClient {
         }
         Collections.shuffle(result);
         return result;
+    }
+
+    /**
+     * Fetches the game-auth item list and builds the same {"mods":[...]} string the official
+     * launcher passes in the Yggdrasil join payload. The reference wrapper fetches this after
+     * the game session starts and before the Yggdrasil handshake; an empty list can make the
+     * server reject the session.
+     */
+    public static String fetchModsJson(Session session, int mcVersionId, int gameType) throws IOException {
+        JsonObject query = new JsonObject();
+        query.addProperty("mc_version_id", mcVersionId);
+        query.addProperty("game_type", gameType);
+        JsonObject response = postSigned(GATEWAY, "/game-auth-item-list/query/search-by-game",
+                query.toString(), session);
+        checkSuccess(response, "查询游戏资源");
+        JsonElement entityElement = response.get("entity");
+        if (entityElement == null || !entityElement.isJsonObject()) {
+            Logging.LOG.log(Level.INFO, "NetEase mods: no entity");
+            return "{\"mods\":[]}";
+        }
+        JsonElement iidElement = entityElement.getAsJsonObject().get("iid_list");
+        if (iidElement == null || !iidElement.isJsonArray() || iidElement.getAsJsonArray().size() == 0) {
+            Logging.LOG.log(Level.INFO, "NetEase mods: empty iid_list");
+            return "{\"mods\":[]}";
+        }
+        JsonArray itemIds = new JsonArray();
+        for (JsonElement iid : iidElement.getAsJsonArray()) {
+            itemIds.add(iid);
+        }
+        JsonObject detailRequest = new JsonObject();
+        detailRequest.add("item_id_list", itemIds);
+        JsonObject detail = postSigned(GATEWAY, "/user-item-download-v2/get-list",
+                detailRequest.toString(), session);
+        checkSuccess(detail, "查询资源详情");
+        JsonArray mods = new JsonArray();
+        JsonElement entities = detail.get("entities");
+        if (entities != null && entities.isJsonArray()) {
+            for (JsonElement entity : entities.getAsJsonArray()) {
+                if (!entity.isJsonObject()) {
+                    continue;
+                }
+                JsonObject item = entity.getAsJsonObject();
+                String itemId = scalar(item.get("item_id"), "");
+                int mtypeid = intValue(item.get("mtypeid"), 0);
+                JsonElement subEntities = item.get("sub_entities");
+                if (subEntities == null || !subEntities.isJsonArray()) {
+                    continue;
+                }
+                for (JsonElement subEntity : subEntities.getAsJsonArray()) {
+                    if (!subEntity.isJsonObject()) {
+                        continue;
+                    }
+                    String jarMd5 = scalar(subEntity.getAsJsonObject().get("jar_md5"), "");
+                    String modPath = itemId + "@" + mtypeid + "@0.jar";
+                    JsonObject mod = new JsonObject();
+                    mod.addProperty("modPath", modPath);
+                    mod.addProperty("name", "");
+                    mod.addProperty("id", modPath);
+                    mod.addProperty("iid", itemId);
+                    mod.addProperty("md5", jarMd5.toUpperCase(Locale.ROOT));
+                    mod.addProperty("version", "");
+                    mods.add(mod);
+                }
+            }
+        }
+        JsonObject result = new JsonObject();
+        result.add("mods", mods);
+        String modsJson = result.toString();
+        Logging.LOG.log(Level.INFO, "NetEase mods: " + mods.size() + " mod(s), "
+                + modsJson.length() + " chars");
+        return modsJson;
     }
 
     private static List<String> extractNames(JsonObject response, String field) {

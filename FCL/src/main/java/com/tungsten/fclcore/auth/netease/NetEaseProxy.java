@@ -355,20 +355,38 @@ public final class NetEaseProxy {
                 + (target.extraSalt.isEmpty() ? "" : ", extra salt"));
 
         Exception last = null;
+        String modInfo = target.modInfo;
+        boolean modsLoaded = false;
+        int mcVersionId = "1.7.10".equals(gameVersion) ? 1007010 : 1008009;
         for (int tokenIndex = 0; tokenIndex < tokens.size(); tokenIndex++) {
             Credential credential = tokens.get(tokenIndex);
             String token = credential.token;
+            boolean sessionStarted = false;
             try {
                 NetEaseClient.interconnGameStart(
                         new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
                         target.serverId);
+                sessionStarted = true;
                 Logging.LOG.log(Level.INFO, "NetEase game session started (token#" + tokenIndex
                         + " " + credential.label + ")");
             } catch (Exception e) {
                 last = e;
                 Logging.LOG.log(Level.WARNING, "NetEase game session failed (token#" + tokenIndex
                         + " " + credential.label + "): " + e.getMessage());
-                continue;
+                if (tokenIndex == 0) {
+                    continue;
+                }
+            }
+            if (sessionStarted && !modsLoaded) {
+                modsLoaded = true;
+                try {
+                    modInfo = NetEaseClient.fetchModsJson(
+                            new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
+                            mcVersionId, 2);
+                } catch (Exception e) {
+                    Logging.LOG.log(Level.WARNING, "NetEase mods fetch failed, using "
+                            + target.modInfo.length() + " char fallback: " + e.getMessage());
+                }
             }
             Set<Integer> rejectCodes = new LinkedHashSet<>();
             boolean networkError = false;
@@ -387,7 +405,7 @@ public final class NetEaseProxy {
                     for (NetEaseClient.Endpoint server : servers) {
                         try {
                             authenticateOnce(target, serverHash, server, gameVersion, salt, version,
-                                    token, true, target.userId);
+                                    token, true, target.userId, modInfo);
                             Logging.LOG.log(Level.INFO, "NetEase auth accepted: token#" + tokenIndex
                                     + " " + credential.label + ", salt " + salt.substring(0, 6)
                                     + "…, launcher " + version);
@@ -425,7 +443,7 @@ public final class NetEaseProxy {
                 for (NetEaseClient.Endpoint server : servers) {
                     try {
                         authenticateOnce(target, serverHash, server, gameVersion, salt, version,
-                                target.token, true, userIdCandidate.token);
+                                target.token, true, userIdCandidate.token, modInfo);
                         Logging.LOG.log(Level.INFO, "NetEase auth accepted: authId="
                                 + userIdCandidate.label + ", salt " + salt.substring(0, 6)
                                 + "…, launcher " + version);
@@ -478,7 +496,8 @@ public final class NetEaseProxy {
 
     private void authenticateOnce(Target target, String serverHash, NetEaseClient.Endpoint server,
                                  String gameVersion, String crcSalt, String launcherVersion,
-                                 String token, boolean skip32, String rawUserId) throws IOException {
+                                 String token, boolean skip32, String rawUserId, String modInfo)
+            throws IOException {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(server.host, server.port), 10000);
             socket.setSoTimeout(30000);
@@ -505,7 +524,7 @@ public final class NetEaseProxy {
             NetEaseCrypto.ChaChaCipher encrypt = NetEaseCrypto.authCipher(token, remoteKey, true);
             NetEaseCrypto.ChaChaCipher decrypt = NetEaseCrypto.authCipher(token, remoteKey, false);
             byte[] body = NetEaseCrypto.authBody(serverHash, Long.parseLong(target.serverId),
-                    gameVersion, target.modInfo, Integer.parseInt(rawUserId), remoteKey,
+                    gameVersion, modInfo, Integer.parseInt(rawUserId), remoteKey,
                     launcherVersion, crcSalt);
             output.write(NetEaseCrypto.chachaPack(encrypt, (byte) 9, body));
             output.flush();

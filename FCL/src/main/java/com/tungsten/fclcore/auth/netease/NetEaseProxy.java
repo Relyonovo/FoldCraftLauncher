@@ -355,29 +355,14 @@ public final class NetEaseProxy {
                 + (target.extraSalt.isEmpty() ? "" : ", extra salt"));
 
         Exception last = null;
-        String modInfo = target.modInfo;
-        boolean modsLoaded = false;
-        int mcVersionId = "1.7.10".equals(gameVersion) ? 1007010 : 1008009;
         for (int tokenIndex = 0; tokenIndex < tokens.size(); tokenIndex++) {
             Credential credential = tokens.get(tokenIndex);
             String token = credential.token;
-            boolean sessionStarted = true;
             if (tokenIndex == 0) {
                 // The working probe and the WtfNel flow skip /game-play-v2/start and only use
                 // the login-start token. Calling /start before the Yggdrasil handshake
                 // consistently leads to status 17, so skip it here.
                 Logging.LOG.log(Level.INFO, "NetEase game session start skipped; using login-start token");
-            }
-            if (sessionStarted && !modsLoaded) {
-                modsLoaded = true;
-                try {
-                    modInfo = NetEaseClient.fetchModsJson(
-                            new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
-                            mcVersionId, 2);
-                } catch (Exception e) {
-                    Logging.LOG.log(Level.WARNING, "NetEase mods fetch failed, using "
-                            + target.modInfo.length() + " char fallback: " + e.getMessage());
-                }
             }
             Set<Integer> rejectCodes = new LinkedHashSet<>();
             boolean networkError = false;
@@ -396,7 +381,7 @@ public final class NetEaseProxy {
                     for (NetEaseClient.Endpoint server : servers) {
                         try {
                             authenticateOnce(target, serverHash, server, gameVersion, salt, version,
-                                    token, true, target.userId, modInfo);
+                                    token, true, target.userId, target.modInfo, tokenIndex == 0);
                             Logging.LOG.log(Level.INFO, "NetEase auth accepted: token#" + tokenIndex
                                     + " " + credential.label + ", salt " + salt.substring(0, 6)
                                     + "…, launcher " + version);
@@ -434,7 +419,7 @@ public final class NetEaseProxy {
                 for (NetEaseClient.Endpoint server : servers) {
                     try {
                         authenticateOnce(target, serverHash, server, gameVersion, salt, version,
-                                target.token, true, userIdCandidate.token, modInfo);
+                                target.token, true, userIdCandidate.token, target.modInfo, false);
                         Logging.LOG.log(Level.INFO, "NetEase auth accepted: authId="
                                 + userIdCandidate.label + ", salt " + salt.substring(0, 6)
                                 + "…, launcher " + version);
@@ -487,7 +472,8 @@ public final class NetEaseProxy {
 
     private void authenticateOnce(Target target, String serverHash, NetEaseClient.Endpoint server,
                                  String gameVersion, String crcSalt, String launcherVersion,
-                                 String token, boolean skip32, String rawUserId, String modInfo)
+                                 String token, boolean skip32, String rawUserId, String modInfo,
+                                 boolean fetchMods)
             throws IOException {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(server.host, server.port), 10000);
@@ -513,10 +499,24 @@ public final class NetEaseProxy {
                 throw new AuthRejectedException(status[0] & 0xFF);
             }
 
+            String authModInfo = modInfo;
+            if (fetchMods) {
+                try {
+                    int mcVersionId = "1.7.10".equals(gameVersion) ? 1007010 : 1008009;
+                    authModInfo = NetEaseClient.fetchModsJson(
+                            new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
+                            mcVersionId, 2);
+                    Logging.LOG.log(Level.INFO, "NetEase mods fetched after Yggdrasil init: "
+                            + authModInfo.length() + " chars");
+                } catch (Exception e) {
+                    Logging.LOG.log(Level.WARNING, "NetEase mods fetch after init failed, using "
+                            + modInfo.length() + " char fallback: " + e.getMessage());
+                }
+            }
             NetEaseCrypto.ChaChaCipher encrypt = NetEaseCrypto.authCipher(token, remoteKey, true);
             NetEaseCrypto.ChaChaCipher decrypt = NetEaseCrypto.authCipher(token, remoteKey, false);
             byte[] body = NetEaseCrypto.authBody(serverHash, Long.parseLong(target.serverId),
-                    gameVersion, modInfo, Integer.parseInt(rawUserId), remoteKey,
+                    gameVersion, authModInfo, Integer.parseInt(rawUserId), remoteKey,
                     launcherVersion, crcSalt);
             output.write(NetEaseCrypto.chachaPack(encrypt, (byte) 9, body));
             output.flush();

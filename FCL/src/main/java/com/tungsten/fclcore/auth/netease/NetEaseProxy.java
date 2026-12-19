@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
 import javax.crypto.Cipher;
@@ -358,6 +359,7 @@ public final class NetEaseProxy {
         for (int tokenIndex = 0; tokenIndex < tokens.size(); tokenIndex++) {
             Credential credential = tokens.get(tokenIndex);
             String token = credential.token;
+            AtomicReference<String> modCache = new AtomicReference<>();
             try {
                 NetEaseClient.interconnGameStart(
                         new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
@@ -389,7 +391,7 @@ public final class NetEaseProxy {
                     for (NetEaseClient.Endpoint server : servers) {
                         try {
                             authenticateOnce(target, serverHash, server, gameVersion, salt, version,
-                                    token, true, target.userId, target.modInfo, tokenIndex == 0);
+                                    token, true, target.userId, target.modInfo, tokenIndex == 0, modCache);
                             Logging.LOG.log(Level.INFO, "NetEase auth accepted: token#" + tokenIndex
                                     + " " + credential.label + ", salt " + salt.substring(0, 6)
                                     + "…, launcher " + version);
@@ -403,6 +405,30 @@ public final class NetEaseProxy {
                             last = e;
                             networkError = true;
                         }
+                    }
+                }
+            }
+            if (tokenIndex == 0 && modCache.get() != null) {
+                // The mods fetch itself rotates the token, so the auth body on the first init
+                // session is rejected. Retry the known-good primary pair with the cached mods
+                // and a fresh init session.
+                String version = versions.get(0);
+                String salt = salts.get(0);
+                for (NetEaseClient.Endpoint server : servers) {
+                    try {
+                        authenticateOnce(target, serverHash, server, gameVersion, salt, version,
+                                token, true, target.userId, target.modInfo, true, modCache);
+                        Logging.LOG.log(Level.INFO, "NetEase auth accepted after cached mods retry: token#"
+                                + tokenIndex + " " + credential.label + ", salt "
+                                + salt.substring(0, 6) + "…, launcher " + version);
+                        return;
+                    } catch (AuthRejectedException e) {
+                        last = e;
+                        rejectCodes.add(e.code);
+                        break;
+                    } catch (Exception e) {
+                        last = e;
+                        networkError = true;
                     }
                 }
             }
@@ -427,7 +453,7 @@ public final class NetEaseProxy {
                 for (NetEaseClient.Endpoint server : servers) {
                     try {
                         authenticateOnce(target, serverHash, server, gameVersion, salt, version,
-                                target.token, true, userIdCandidate.token, target.modInfo, false);
+                                target.token, true, userIdCandidate.token, target.modInfo, false, null);
                         Logging.LOG.log(Level.INFO, "NetEase auth accepted: authId="
                                 + userIdCandidate.label + ", salt " + salt.substring(0, 6)
                                 + "…, launcher " + version);
@@ -481,7 +507,7 @@ public final class NetEaseProxy {
     private void authenticateOnce(Target target, String serverHash, NetEaseClient.Endpoint server,
                                  String gameVersion, String crcSalt, String launcherVersion,
                                  String token, boolean skip32, String rawUserId, String modInfo,
-                                 boolean fetchMods)
+                                 boolean fetchMods, AtomicReference<String> modCache)
             throws IOException {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(server.host, server.port), 10000);
@@ -509,16 +535,25 @@ public final class NetEaseProxy {
 
             String authModInfo = modInfo;
             if (fetchMods) {
-                try {
-                    int mcVersionId = "1.7.10".equals(gameVersion) ? 1007010 : 1008009;
-                    authModInfo = NetEaseClient.fetchModsJson(
-                            new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
-                            mcVersionId, 2);
-                    Logging.LOG.log(Level.INFO, "NetEase mods fetched after Yggdrasil init: "
-                            + authModInfo.length() + " chars");
-                } catch (Exception e) {
-                    Logging.LOG.log(Level.WARNING, "NetEase mods fetch after init failed, using "
-                            + modInfo.length() + " char fallback: " + e.getMessage());
+                String cached = modCache == null ? null : modCache.get();
+                if (cached == null) {
+                    try {
+                        int mcVersionId = "1.7.10".equals(gameVersion) ? 1007010 : 1008009;
+                        cached = NetEaseClient.fetchModsJson(
+                                new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
+                                mcVersionId, 2);
+                        if (modCache != null) {
+                            modCache.set(cached);
+                        }
+                        Logging.LOG.log(Level.INFO, "NetEase mods fetched after Yggdrasil init: "
+                                + cached.length() + " chars");
+                    } catch (Exception e) {
+                        Logging.LOG.log(Level.WARNING, "NetEase mods fetch after init failed, using "
+                                + modInfo.length() + " char fallback: " + e.getMessage());
+                    }
+                }
+                if (cached != null) {
+                    authModInfo = cached;
                 }
             }
             NetEaseCrypto.ChaChaCipher encrypt = NetEaseCrypto.authCipher(token, remoteKey, true);
@@ -526,10 +561,21 @@ public final class NetEaseProxy {
             byte[] body = NetEaseCrypto.authBody(serverHash, Long.parseLong(target.serverId),
                     gameVersion, authModInfo, Integer.parseInt(rawUserId), remoteKey,
                     launcherVersion, crcSalt);
-            output.write(NetEaseCrypto.chachaPack(encrypt, (byte) 9, body));
-            output.flush();
-            byte[] response = readLeFrame(input);
-            NetEaseCrypto.chachaUnpack(decrypt, response);
+            try {
+                output.write(NetEaseCrypto.chachaPack(encrypt, (byte) 9, body));
+                output.flush();
+                byte[] response = readLeFrame(input);
+                byte[] plain = NetEaseCrypto.chachaUnpack(decrypt, response);
+                Logging.LOG.log(Level.INFO, "NetEase auth body response: " + response.length
+                        + " bytes, plain " + plain.length + " bytes"
+                        + (plain.length > 0 ? ", first " + (plain[0] & 0xFF) : ""));
+            } catch (Exception e) {
+                Logging.LOG.log(Level.WARNING, "NetEase auth body failed: " + e);
+                if (e instanceof IOException) {
+                    throw (IOException) e;
+                }
+                throw new IOException(e);
+            }
         }
     }
 

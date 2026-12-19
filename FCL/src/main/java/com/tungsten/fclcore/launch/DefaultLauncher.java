@@ -302,6 +302,17 @@ public class DefaultLauncher {
 
     private void addLWJGLClassPath(Set<String> classpath) {
         Set<String> temp = new LinkedHashSet<>();
+        // LWJGL 的 Library.loadSystem 先按 classpath 资源名（如 liblwjgl.so）查找，找不到才用
+        // org.lwjgl.librarypath；部分客户端 jar 根目录自带旧版 LWJGL 原生库（如 LWJGL 2 的
+        // liblwjgl.so），会抢先被加载并导致 org.lwjgl.system.Library 初始化失败。
+        // 把 FCL 自带的原生库目录放到 classpath 最前，保证命中的是当前 LWJGL 版本对应的库。
+        File nativesDir = new File(
+                FCLPath.LWJGL_DIR,
+                lwjglVersion + "/natives/" + Architecture.archAsStringAndroid(Architecture.getDeviceArchitecture())
+        );
+        if (nativesDir.isDirectory()) {
+            temp.add(nativesDir.getAbsolutePath());
+        }
         File dir = new File(FCLPath.LWJGL_DIR, lwjglVersion);
         temp.add(dir.getAbsolutePath() + "/lwjgl.jar");
         if (useLwjglX) {

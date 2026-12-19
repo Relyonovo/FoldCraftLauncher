@@ -37,6 +37,8 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private var selectedInfo: NetEaseClient.ServerInfo? = null
     private var selectedEndpoint: NetEaseClient.Endpoint? = null
     private var busy = false
+    private var smsUpPhone: String? = null
+    private var smsUpContent: String? = null
 
     private enum class Mode { SMS, PASSWORD, SAUTH, SEARCH, ROLES, CREATE_ROLE }
 
@@ -66,6 +68,8 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
 
     private fun showMode(next: Mode) {
         mode = next
+        smsUpPhone = null
+        smsUpContent = null
         binding.input.isEnabled = true
         binding.password.isEnabled = true
         binding.sendCode.isEnabled = true
@@ -197,7 +201,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private fun onAction() {
         if (busy) return
         when (mode) {
-            Mode.SMS -> smsLogin()
+            Mode.SMS -> if (smsUpContent != null) confirmSmsUp() else smsLogin()
             Mode.PASSWORD -> passwordLogin()
             Mode.SAUTH -> sauthLogin()
             Mode.SEARCH -> search()
@@ -213,13 +217,63 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
             binding.status.text = "请输入手机号"
             return
         }
-        setBusy(true, "正在发送验证码…")
-        submit({ NetEaseClient.sendLoginSmsCode(phone) }) { _, error ->
+        setBusy(true, "正在获取短信验证…")
+        submit({ NetEaseClient.requestLoginSms(phone) }) { request, error ->
             setBusy(false)
-            if (error != null) {
-                binding.status.text = "发送验证码失败：" + errorText(error)
+            if (error != null || request == null) {
+                binding.status.text = "获取短信验证失败：" + errorText(error)
+                return@submit
+            }
+            when {
+                request.ticket.isNotEmpty() -> {
+                    setBusy(true, "短信验证已通过，正在完成登录…")
+                    submit({ NetEaseClient.loginWithLoginSmsTicket(phone, request.ticket) }) { result, loginError ->
+                        handleAuthResult(result, loginError, Mode.SMS)
+                    }
+                }
+                request.needsUpSms() -> {
+                    smsUpPhone = phone
+                    smsUpContent = request.smsContent
+                    binding.password.visibility = View.GONE
+                    binding.password.setText("")
+                    binding.action.text = "我已发送"
+                    binding.sendCode.text = "重新获取"
+                    val instruction = "请用本机编辑短信「" + request.smsContent + "」发送到 "
+                            + request.smsNumber + "，发送后点「我已发送」"
+                    binding.status.text = request.tips.ifEmpty { instruction }
+                }
+                else -> {
+                    smsUpPhone = null
+                    smsUpContent = null
+                    binding.password.visibility = View.VISIBLE
+                    binding.password.hint = "短信验证码"
+                    binding.password.setText("")
+                    binding.action.text = "登录"
+                    binding.sendCode.text = "获取验证码"
+                    binding.status.text = "验证码已发送，请查收短信并填写"
+                }
+            }
+        }
+    }
+
+    private fun confirmSmsUp() {
+        val phone = smsUpPhone ?: binding.input.text?.toString().orEmpty().trim()
+        val content = smsUpContent
+        if (phone.isEmpty()) {
+            binding.status.text = "请输入手机号"
+            return
+        }
+        if (content.isNullOrEmpty()) {
+            binding.status.text = "没有待确认的短信验证"
+            return
+        }
+        setBusy(true, "正在确认短信验证…")
+        submit({ NetEaseClient.confirmLoginSmsUp(phone, content) }) { result, error ->
+            if (error != null || result == null) {
+                setBusy(false)
+                binding.status.text = "短信验证未通过：" + errorText(error)
             } else {
-                binding.status.text = "验证码已发送，请查收短信并填写"
+                handleAuthResult(result, null, Mode.SMS)
             }
         }
     }

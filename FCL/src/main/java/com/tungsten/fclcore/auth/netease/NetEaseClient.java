@@ -134,6 +134,44 @@ public final class NetEaseClient {
         }
     }
 
+    /** Result of requesting an SMS login code. */
+    public static final class SmsRequest {
+        public final boolean codeSent;
+        public final String ticket;
+        public final String smsContent;
+        public final String smsNumber;
+        public final String tips;
+        public final String verifyUrl;
+
+        private SmsRequest(boolean codeSent, String ticket, String smsContent,
+                           String smsNumber, String tips, String verifyUrl) {
+            this.codeSent = codeSent;
+            this.ticket = ticket;
+            this.smsContent = smsContent;
+            this.smsNumber = smsNumber;
+            this.tips = tips;
+            this.verifyUrl = verifyUrl;
+        }
+
+        static SmsRequest codeSent() {
+            return new SmsRequest(true, "", "", "", "", "");
+        }
+
+        static SmsRequest ticket(String ticket) {
+            return new SmsRequest(false, ticket, "", "", "", "");
+        }
+
+        static SmsRequest upSms(String content, String number, String tips, String verifyUrl) {
+            return new SmsRequest(false, "", content, number, tips, verifyUrl);
+        }
+
+        /** True when NetEase wants the account's phone to send an up-SMS (上行短信). */
+        public boolean needsUpSms() {
+            return smsContent != null && !smsContent.isEmpty()
+                    && smsNumber != null && !smsNumber.isEmpty();
+        }
+    }
+
     public static final class Server {
         public final String id;
         public final String name;
@@ -478,6 +516,103 @@ public final class NetEaseClient {
         postForm(SERVICE + "/mpay/api/users/login/mobile/get_sms", form);
     }
 
+    /**
+     * Requests an SMS login. NetEase may answer with either a downlink code, an up-SMS
+     * challenge (reply_sms: the user sends that content to that number and then confirms),
+     * or a ticket when an earlier up-SMS already passed.
+     */
+    public static SmsRequest requestLoginSms(String phone) throws IOException {
+        String normalized = requirePhone(phone);
+        MpayDevice device = getMpayDevice();
+        Map<String, String> form = mpayBaseParams(false);
+        form.put("device_id", device.id);
+        form.put("mobile", normalized);
+        RawResponse response = postFormRaw(
+                SERVICE + "/mpay/api/users/login/mobile/get_sms", form);
+        JsonObject json = parseObjectQuietly(response.body);
+        if (response.code >= 200 && response.code < 300) {
+            String ticket = string(json, "ticket", "");
+            if (!ticket.isEmpty()) {
+                Logging.LOG.log(Level.INFO, "NetEase get_sms returned ticket");
+                return SmsRequest.ticket(ticket);
+            }
+            Logging.LOG.log(Level.INFO, "NetEase get_sms sent a code");
+            return SmsRequest.codeSent();
+        }
+        String reason = string(json, "reason", string(json, "message", ""));
+        JsonElement reply = json.get("reply_sms");
+        if (reply != null && reply.isJsonObject()) {
+            JsonObject replyObject = reply.getAsJsonObject();
+            String content = string(replyObject, "content", "");
+            String number = string(replyObject, "number", "");
+            String tips = string(replyObject, "tips", reason);
+            String verifyUrl = string(json, "verify_url", string(replyObject, "verify_url", ""));
+            if (!content.isEmpty() && !number.isEmpty()) {
+                Logging.LOG.log(Level.INFO, "NetEase get_sms requires up-SMS: content=" + content
+                        + " number=" + number + " code=" + intValue(json.get("code"), response.code));
+                return SmsRequest.upSms(content, number, tips, verifyUrl);
+            }
+        }
+        throw new IOException("发送验证码失败：" + (reason.isEmpty() ? "HTTP " + response.code : reason));
+    }
+
+    /** Confirms that the user sent the up-SMS; returns the game Session once NetEase has received it. */
+    public static Session confirmLoginSmsUp(String phone, String upContent) throws IOException {
+        String normalized = requirePhone(phone);
+        if (upContent == null || upContent.trim().isEmpty()) {
+            throw new IOException("缺少短信验证内容");
+        }
+        MpayDevice device = getMpayDevice();
+        IOException lastError = null;
+        for (int attempt = 0; attempt < 6; attempt++) {
+            Map<String, String> form = mpayBaseParams(false);
+            form.put("device_id", device.id);
+            form.put("mobile", normalized);
+            form.put("smscode", "");
+            form.put("up_content", upContent.trim());
+            RawResponse response = postFormRaw(
+                    SERVICE + "/mpay/api/users/login/mobile/verify_sms", form);
+            JsonObject json = parseObjectQuietly(response.body);
+            String ticket = string(json, "ticket", "");
+            if (response.code >= 200 && response.code < 300 && !ticket.isEmpty()) {
+                Logging.LOG.log(Level.INFO, "NetEase up-SMS confirmed on attempt " + (attempt + 1));
+                JsonObject user = finishPhoneLogin(device, normalized, ticket);
+                return completeMpayLogin(user, device);
+            }
+            String reason = string(json, "reason", string(json, "message", ""));
+            int code = intValue(json.get("code"), response.code);
+            lastError = new IOException("短信上行验证未通过："
+                    + (reason.isEmpty() ? "HTTP " + response.code : reason));
+            // NetEase can take a few seconds to receive the user's SMS; retry before giving up.
+            boolean retryable = response.code >= 200 && response.code < 300
+                    || code == 1373
+                    || reason.contains("未收到")
+                    || reason.contains("请发送")
+                    || reason.contains("稍后");
+            if (!retryable || attempt == 5) {
+                throw lastError;
+            }
+            try {
+                Thread.sleep(2000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("短信上行验证被中断", e);
+            }
+        }
+        throw lastError == null ? new IOException("短信上行验证失败") : lastError;
+    }
+
+    /** Finishes a login for a ticket returned directly by get_sms (up-SMS already verified). */
+    public static Session loginWithLoginSmsTicket(String phone, String ticket) throws IOException {
+        String normalized = requirePhone(phone);
+        if (ticket == null || ticket.trim().isEmpty()) {
+            throw new IOException("无效的短信验证票据");
+        }
+        MpayDevice device = getMpayDevice();
+        JsonObject user = finishPhoneLogin(device, normalized, ticket.trim());
+        return completeMpayLogin(user, device);
+    }
+
     /** Phone number + SMS code login. */
     public static Session loginWithPhoneSms(String phone, String code) throws IOException {
         String normalized = requirePhone(phone);
@@ -812,6 +947,58 @@ public final class NetEaseClient {
             output.write(body);
         }
         return readResponse(connection, url);
+    }
+
+    private static final class RawResponse {
+        final int code;
+        final byte[] body;
+
+        RawResponse(int code, byte[] body) {
+            this.code = code;
+            this.body = body;
+        }
+    }
+
+    /** Posts a form and returns the status/body without throwing on non-2xx responses. */
+    private static RawResponse postFormRaw(String url, Map<String, String> parameters) throws IOException {
+        StringBuilder builder = new StringBuilder();
+        for (Map.Entry<String, String> entry : parameters.entrySet()) {
+            if (builder.length() > 0) {
+                builder.append('&');
+            }
+            builder.append(urlEncode(entry.getKey())).append('=').append(urlEncode(entry.getValue()));
+        }
+        byte[] body = builder.toString().getBytes(StandardCharsets.UTF_8);
+        HttpURLConnection connection = open(url, latestLauncherVersion(), null);
+        connection.setRequestMethod("POST");
+        connection.setDoOutput(true);
+        connection.setFixedLengthStreamingMode(body.length);
+        connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+        try (OutputStream output = connection.getOutputStream()) {
+            output.write(body);
+        }
+        int code = connection.getResponseCode();
+        InputStream input = code >= 200 && code < 300 ? connection.getInputStream() : connection.getErrorStream();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        if (input != null) {
+            try (InputStream stream = input) {
+                byte[] buffer = new byte[8192];
+                int count;
+                while ((count = stream.read(buffer)) != -1) {
+                    bytes.write(buffer, 0, count);
+                }
+            }
+        }
+        connection.disconnect();
+        return new RawResponse(code, bytes.toByteArray());
+    }
+
+    private static JsonObject parseObjectQuietly(byte[] bytes) {
+        try {
+            return parseObject(bytes);
+        } catch (IOException e) {
+            return new JsonObject();
+        }
     }
 
     private static JsonObject parseObject(byte[] bytes) throws IOException {

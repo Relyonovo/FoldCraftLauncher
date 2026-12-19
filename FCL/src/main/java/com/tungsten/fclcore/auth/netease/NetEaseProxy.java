@@ -358,11 +358,19 @@ public final class NetEaseProxy {
         for (int tokenIndex = 0; tokenIndex < tokens.size(); tokenIndex++) {
             Credential credential = tokens.get(tokenIndex);
             String token = credential.token;
-            if (tokenIndex == 0) {
-                // The working probe and the WtfNel flow skip /game-play-v2/start and only use
-                // the login-start token. Calling /start before the Yggdrasil handshake
-                // consistently leads to status 17, so skip it here.
-                Logging.LOG.log(Level.INFO, "NetEase game session start skipped; using login-start token");
+            try {
+                NetEaseClient.interconnGameStart(
+                        new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
+                        target.serverId);
+                Logging.LOG.log(Level.INFO, "NetEase game session started (token#" + tokenIndex
+                        + " " + credential.label + ")");
+            } catch (Exception e) {
+                last = e;
+                Logging.LOG.log(Level.WARNING, "NetEase game session failed (token#" + tokenIndex
+                        + " " + credential.label + "): " + e.getMessage());
+                if (tokenIndex == 0) {
+                    continue;
+                }
             }
             Set<Integer> rejectCodes = new LinkedHashSet<>();
             boolean networkError = false;

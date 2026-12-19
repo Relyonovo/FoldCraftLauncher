@@ -596,7 +596,8 @@ public final class NetEaseCrypto {
 
         private void generateKeyStream() {
             int[] x = state.clone();
-            for (int i = 0; i < 10; i++) {
+            // NetEase's join protocol uses ChaCha8 (the reference's ChaChaPacker sets rounds = 8).
+            for (int i = 0; i < 4; i++) {
                 quarter(x, 0, 4, 8, 12);
                 quarter(x, 1, 5, 9, 13);
                 quarter(x, 2, 6, 10, 14);

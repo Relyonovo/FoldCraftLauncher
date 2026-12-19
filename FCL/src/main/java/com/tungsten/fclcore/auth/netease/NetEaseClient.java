@@ -1209,39 +1209,58 @@ public final class NetEaseClient {
         }
         // The join-server modInfo also contains the server resource pack's .minecraft/mods jars
         // (WtfNel ModInfoProvider step 2). The core item list alone is not enough.
-        try {
-            JsonObject packQuery = new JsonObject();
-            packQuery.addProperty("item_id", gameId);
-            packQuery.addProperty("length", 0);
-            packQuery.addProperty("offset", 0);
-            JsonObject packResponse = postSigned(MCL, "/user-item-download-v2",
-                    packQuery.toString(), session);
-            checkSuccess(packResponse, "查询服务器客户端资源");
-            JsonElement packEntity = packResponse.get("entity");
-            if (packEntity != null && packEntity.isJsonObject()) {
-                JsonElement packSubs = packEntity.getAsJsonObject().get("sub_entities");
-                if (packSubs != null && packSubs.isJsonArray()) {
-                    for (JsonElement packSub : packSubs.getAsJsonArray()) {
-                        if (!packSub.isJsonObject()) {
-                            continue;
+        // If the pack is already cached, read it locally: the MCL metadata request can take
+        // longer than the Minecraft connection timeout (it was observed timing out for 30s
+        // and making the client fail with "Failed to connect ... Timed out").
+        File packRoot = cacheDirectory == null ? null : new File(cacheDirectory, "netease-server-packs");
+        File cachedPack = packRoot == null ? null : new File(packRoot, gameId + ".7z");
+        File cachedPackMd5 = packRoot == null ? null : new File(packRoot, gameId + ".md5");
+        if (cachedPack != null && cachedPack.isFile() && cachedPackMd5 != null && cachedPackMd5.isFile()) {
+            try {
+                List<JsonObject> serverMods = fetchServerMods("", readText(cachedPackMd5).trim(), gameId);
+                for (JsonObject mod : serverMods) {
+                    mods.add(mod);
+                }
+                Logging.LOG.log(Level.INFO, "NetEase server mods from cache: " + serverMods.size()
+                        + " mod(s)");
+            } catch (Exception e) {
+                Logging.LOG.log(Level.WARNING, "NetEase server mods cache read failed: " + e.getMessage());
+            }
+        } else {
+            try {
+                JsonObject packQuery = new JsonObject();
+                packQuery.addProperty("item_id", gameId);
+                packQuery.addProperty("length", 0);
+                packQuery.addProperty("offset", 0);
+                JsonObject packResponse = postSigned(MCL, "/user-item-download-v2",
+                        packQuery.toString(), session);
+                checkSuccess(packResponse, "查询服务器客户端资源");
+                JsonElement packEntity = packResponse.get("entity");
+                if (packEntity != null && packEntity.isJsonObject()) {
+                    JsonElement packSubs = packEntity.getAsJsonObject().get("sub_entities");
+                    if (packSubs != null && packSubs.isJsonArray()) {
+                        for (JsonElement packSub : packSubs.getAsJsonArray()) {
+                            if (!packSub.isJsonObject()) {
+                                continue;
+                            }
+                            JsonObject pack = packSub.getAsJsonObject();
+                            String resUrl = scalar(pack.get("res_url"), "");
+                            String resMd5 = scalar(pack.get("res_md5"), "");
+                            if (resUrl.isEmpty()) {
+                                continue;
+                            }
+                            List<JsonObject> serverMods = fetchServerMods(resUrl, resMd5, gameId);
+                            for (JsonObject mod : serverMods) {
+                                mods.add(mod);
+                            }
+                            Logging.LOG.log(Level.INFO, "NetEase server mods: " + serverMods.size()
+                                    + " mod(s)");
                         }
-                        JsonObject pack = packSub.getAsJsonObject();
-                        String resUrl = scalar(pack.get("res_url"), "");
-                        String resMd5 = scalar(pack.get("res_md5"), "");
-                        if (resUrl.isEmpty()) {
-                            continue;
-                        }
-                        List<JsonObject> serverMods = fetchServerMods(resUrl, resMd5, gameId);
-                        for (JsonObject mod : serverMods) {
-                            mods.add(mod);
-                        }
-                        Logging.LOG.log(Level.INFO, "NetEase server mods: " + serverMods.size()
-                                + " mod(s)");
                     }
                 }
+            } catch (Exception e) {
+                Logging.LOG.log(Level.WARNING, "NetEase server mods fetch failed: " + e.getMessage());
             }
-        } catch (Exception e) {
-            Logging.LOG.log(Level.WARNING, "NetEase server mods fetch failed: " + e.getMessage());
         }
         JsonObject result = new JsonObject();
         result.add("mods", mods);

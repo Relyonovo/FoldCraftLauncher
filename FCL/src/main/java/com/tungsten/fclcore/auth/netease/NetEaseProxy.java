@@ -245,9 +245,7 @@ public final class NetEaseProxy {
             byte[] verifyToken = protocol == 5 ? encryption.readShortBytes() : encryption.readByteArray();
             byte[] secretKey = new byte[16];
             RANDOM.nextBytes(secretKey);
-            String serverHash = NetEaseCrypto.minecraftServerHash(serverId, secretKey, publicKey);
-
-            authenticate(target, serverHash, gameVersion);
+            authenticate(target, serverId, gameVersion);
 
             Cipher rsa = Cipher.getInstance("RSA/ECB/PKCS1Padding");
             rsa.init(Cipher.ENCRYPT_MODE, KeyFactory.getInstance("RSA")
@@ -317,7 +315,7 @@ public final class NetEaseProxy {
      * same connection. The plain (non-Skip32) auth id is not tried: the game auth server resolves
      * the raw id to an unknown user, so Skip32 is the wanted form.
      */
-    private void authenticate(Target target, String serverHash, String gameVersion) throws IOException {
+    private void authenticate(Target target, String serverId, String gameVersion) throws IOException {
         List<NetEaseClient.Endpoint> servers = NetEaseClient.fetchAuthServers();
         if (servers.isEmpty()) {
             throw new IOException("未找到网易认证服务器");
@@ -390,7 +388,7 @@ public final class NetEaseProxy {
                     String salt = salts.get(saltIndex);
                     for (NetEaseClient.Endpoint server : servers) {
                         try {
-                            authenticateOnce(target, serverHash, server, gameVersion, salt, version,
+                            authenticateOnce(target, serverId, server, gameVersion, salt, version,
                                     token, true, target.userId, target.modInfo, tokenIndex == 0, modCache);
                             Logging.LOG.log(Level.INFO, "NetEase auth accepted: token#" + tokenIndex
                                     + " " + credential.label + ", salt " + salt.substring(0, 6)
@@ -416,7 +414,7 @@ public final class NetEaseProxy {
                 String salt = salts.get(0);
                 for (NetEaseClient.Endpoint server : servers) {
                     try {
-                        authenticateOnce(target, serverHash, server, gameVersion, salt, version,
+                        authenticateOnce(target, serverId, server, gameVersion, salt, version,
                                 token, true, target.userId, target.modInfo, true, modCache);
                         Logging.LOG.log(Level.INFO, "NetEase auth accepted after cached mods retry: token#"
                                 + tokenIndex + " " + credential.label + ", salt "
@@ -452,7 +450,7 @@ public final class NetEaseProxy {
                 String version = versions.get(0);
                 for (NetEaseClient.Endpoint server : servers) {
                     try {
-                        authenticateOnce(target, serverHash, server, gameVersion, salt, version,
+                        authenticateOnce(target, serverId, server, gameVersion, salt, version,
                                 target.token, true, userIdCandidate.token, target.modInfo, false, null);
                         Logging.LOG.log(Level.INFO, "NetEase auth accepted: authId="
                                 + userIdCandidate.label + ", salt " + salt.substring(0, 6)
@@ -504,7 +502,7 @@ public final class NetEaseProxy {
         }
     }
 
-    private void authenticateOnce(Target target, String serverHash, NetEaseClient.Endpoint server,
+    private void authenticateOnce(Target target, String serverId, NetEaseClient.Endpoint server,
                                  String gameVersion, String crcSalt, String launcherVersion,
                                  String token, boolean skip32, String rawUserId, String modInfo,
                                  boolean fetchMods, AtomicReference<String> modCache)
@@ -558,7 +556,7 @@ public final class NetEaseProxy {
             }
             NetEaseCrypto.ChaChaCipher encrypt = NetEaseCrypto.authCipher(token, remoteKey, true);
             NetEaseCrypto.ChaChaCipher decrypt = NetEaseCrypto.authCipher(token, remoteKey, false);
-            byte[] body = NetEaseCrypto.authBody(serverHash, Long.parseLong(target.serverId),
+            byte[] body = NetEaseCrypto.authBody(serverId, Long.parseLong(target.serverId),
                     gameVersion, authModInfo, Integer.parseInt(rawUserId), remoteKey,
                     launcherVersion, crcSalt);
             try {

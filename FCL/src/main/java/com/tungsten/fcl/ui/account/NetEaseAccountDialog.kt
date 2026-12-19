@@ -238,8 +238,8 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                     binding.password.setText("")
                     binding.action.text = "我已发送"
                     binding.sendCode.text = "重新获取"
-                    val instruction = "请用本机编辑短信「" + request.smsContent + "」发送到 "
-                            + request.smsNumber + "，发送后点「我已发送」"
+                    val instruction = "请用本机编辑短信「" + request.smsContent + "」发送到 " +
+                            request.smsNumber + "，发送后点「我已发送」"
                     binding.status.text = request.tips.ifEmpty { instruction }
                 }
                 else -> {

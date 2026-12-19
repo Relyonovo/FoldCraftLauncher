@@ -14,6 +14,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -304,10 +305,13 @@ public final class NetEaseClient {
         Logging.LOG.log(Level.INFO, "NetEase login-otp: aid=" + aid + " verify_status=" + loginVerifyStatus
                 + " lock_time=" + scalar(otp.get("lock_time"), ""));
 
-        String udid = string(cookie, "udid", "");
+        String udid = officialDeviceUdid(
+                string(cookie, "udid", ""),
+                string(cookie, "deviceid", ""),
+                string(cookie, "sdkuid", ""));
         JsonObject device = new JsonObject();
         device.addProperty("os_name", "windows");
-        device.addProperty("os_ver", "Microsoft Windows 11 Pro");
+        device.addProperty("os_ver", "Microsoft Windows 11 专业版");
         device.addProperty("mac_addr", string(cookie, "mac_addr", randomMac()));
         device.addProperty("udid", udid);
         device.addProperty("app_ver", launcherVersion);
@@ -315,7 +319,7 @@ public final class NetEaseClient {
         device.addProperty("network", "");
         device.addProperty("disk", string(cookie, "disk", randomHex(8).toUpperCase(Locale.ROOT)));
         device.addProperty("is64bit", "1");
-        device.addProperty("video_card1", "Microsoft Hyper-V Video");
+        device.addProperty("video_card1", "Microsoft Hyper-V 视频");
         device.addProperty("video_card2", "Microsoft Remote Display Adapter");
         device.addProperty("video_card3", "");
         device.addProperty("video_card4", "");
@@ -685,6 +689,24 @@ public final class NetEaseClient {
             builder.append(alphabet.charAt(SECURE_RANDOM.nextInt(alphabet.length())));
         }
         return builder.toString();
+    }
+
+    private static String officialDeviceUdid(String cookieUdid, String deviceId, String sdkUid) {
+        if (cookieUdid.startsWith("0000000000000000") && cookieUdid.length() <= 32) {
+            return cookieUdid;
+        }
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest((cookieUdid + "|" + deviceId + "|" + sdkUid)
+                    .getBytes(StandardCharsets.UTF_8));
+            StringBuilder suffix = new StringBuilder();
+            for (int i = 0; i < 4; i++) {
+                suffix.append(String.format(Locale.ROOT, "%02X", hash[i] & 0xFF));
+            }
+            return "0000000000000000" + suffix;
+        } catch (Exception e) {
+            return "0000000000000000" + randomHex(8).toUpperCase(Locale.ROOT);
+        }
     }
 
     private static byte[] postForm(String url, Map<String, String> parameters) throws IOException {

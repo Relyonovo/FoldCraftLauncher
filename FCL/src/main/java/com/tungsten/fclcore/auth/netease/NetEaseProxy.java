@@ -434,6 +434,38 @@ public final class NetEaseProxy {
                     }
                 }
             }
+            if (tokenIndex == 0 && sessionStarted) {
+                // The server keeps rejecting the freshly settled token for a few more seconds.
+                // Retry the known-good primary pair (remote salt + newest launcher version)
+                // until the game-session token has finished rotating.
+                String version = versions.get(0);
+                String salt = salts.get(0);
+                for (int retry = 0; retry < 6; retry++) {
+                    try {
+                        Thread.sleep(3000L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    for (NetEaseClient.Endpoint server : servers) {
+                        try {
+                            authenticateOnce(target, serverHash, server, gameVersion, salt, version,
+                                    token, true, target.userId, modInfo);
+                            Logging.LOG.log(Level.INFO, "NetEase auth accepted after wait: token#"
+                                    + tokenIndex + " " + credential.label + ", retry " + (retry + 1)
+                                    + ", salt " + salt.substring(0, 6) + "…, launcher " + version);
+                            return;
+                        } catch (AuthRejectedException e) {
+                            last = e;
+                            rejectCodes.add(e.code);
+                            break;
+                        } catch (Exception e) {
+                            last = e;
+                            networkError = true;
+                        }
+                    }
+                }
+            }
             Logging.LOG.log(Level.INFO, "NetEase auth: token#" + tokenIndex + " " + credential.label
                     + " rejected, status=" + rejectCodes + (networkError ? ", network errors" : ""));
         }

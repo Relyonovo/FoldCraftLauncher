@@ -281,7 +281,17 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         }
         setBusy(true, "正在登录网易账号…")
         submit({ NetEaseClient.loginWithCredentials(account, password) }) { result, error ->
-            handleAuthResult(result, error, Mode.PASSWORD)
+            if (error != null && NetEaseClient.isPhoneLogin(account) &&
+                error.message?.contains("短信验证码") == true) {
+                // NetEase requires SMS verification on a new/untrusted device. Keep this
+                // device identity, let the user verify once, then password login can reuse it.
+                setBusy(false)
+                showMode(Mode.SMS)
+                binding.input.setText(account)
+                binding.status.text = "该设备需要短信验证：已切到短信登录，点“获取验证码”"
+            } else {
+                handleAuthResult(result, error, Mode.PASSWORD)
+            }
         }
     }
 

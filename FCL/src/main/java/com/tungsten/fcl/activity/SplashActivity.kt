@@ -31,6 +31,7 @@ import com.tungsten.fcl.setting.Controllers
 import com.tungsten.fcl.util.LegalAgreement
 import com.tungsten.fcl.util.RuntimeUtils
 import com.tungsten.fclauncher.utils.FCLPath
+import com.tungsten.fclcore.auth.netease.NetEaseClient
 import com.tungsten.fclcore.util.Logging
 import com.tungsten.fclcore.util.io.FileUtils
 import com.tungsten.fcllibrary.component.FCLActivity
@@ -126,6 +127,7 @@ class SplashActivity : FCLActivity() {
         lifecycleScope.launch {
             async(Dispatchers.IO) {
                 FCLPath.loadPaths(this@SplashActivity)
+                NetEaseClient.setMpayDeviceDirectory(File(FCLPath.FILES_DIR))
                 Logging.start(Paths.get(FCLPath.LOG_DIR))
                 initState()
             }.await()

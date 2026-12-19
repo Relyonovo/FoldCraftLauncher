@@ -55,8 +55,10 @@ public final class NetEaseClient {
     private static final Pattern PATCH_KEY = Pattern.compile("\"([0-9][0-9.]*)\"\\s*:");
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static volatile String cachedLauncherVersion;
+    private static final String MPAY_DEVICE_FILE = "netease-mpay-device.json";
     private static volatile MpayDevice cachedMpayDevice;
     private static volatile File cacheDirectory;
+    private static volatile File mpayDeviceDirectory;
 
     private NetEaseClient() {
     }
@@ -64,6 +66,11 @@ public final class NetEaseClient {
     /** Root directory for the server resource-pack cache (set by the launcher before game start). */
     public static void setCacheDirectory(File directory) {
         cacheDirectory = directory;
+    }
+
+    /** Directory where the MPay device identity is persisted across launches. */
+    public static void setMpayDeviceDirectory(File directory) {
+        mpayDeviceDirectory = directory;
     }
 
     public static final class Session {
@@ -525,6 +532,11 @@ public final class NetEaseClient {
             if (cachedMpayDevice != null) {
                 return cachedMpayDevice;
             }
+            MpayDevice saved = loadMpayDevice();
+            if (saved != null) {
+                cachedMpayDevice = saved;
+                return saved;
+            }
             String uniqueId = UUID.randomUUID().toString().replace("-", "");
             Map<String, String> form = mpayBaseParams(false);
             form.put("unique_id", uniqueId);
@@ -548,8 +560,63 @@ public final class NetEaseClient {
             if (id.isEmpty() || key.isEmpty()) {
                 throw new IOException("网易设备注册响应缺少 id/key");
             }
-            cachedMpayDevice = new MpayDevice(id, uniqueId, key);
-            return cachedMpayDevice;
+            MpayDevice mpayDevice = new MpayDevice(id, uniqueId, key);
+            cachedMpayDevice = mpayDevice;
+            saveMpayDevice(mpayDevice);
+            return mpayDevice;
+        }
+    }
+
+    /** Loads the MPay device saved by an earlier launch, or null when there is none yet. */
+    private static MpayDevice loadMpayDevice() {
+        File directory = mpayDeviceDirectory;
+        if (directory == null) {
+            return null;
+        }
+        File file = new File(directory, MPAY_DEVICE_FILE);
+        if (!file.isFile()) {
+            return null;
+        }
+        try (InputStream input = new FileInputStream(file)) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                output.write(buffer, 0, count);
+            }
+            JsonObject object = JsonParser.parseString(
+                    new String(output.toByteArray(), StandardCharsets.UTF_8)).getAsJsonObject();
+            String id = string(object, "id", "");
+            String uniqueId = string(object, "unique_id", "");
+            String key = string(object, "key", "");
+            if (!id.isEmpty() && !uniqueId.isEmpty() && !key.isEmpty()) {
+                return new MpayDevice(id, uniqueId, key);
+            }
+        } catch (Exception e) {
+            Logging.LOG.log(Level.WARNING, "读取网易 MPay 设备失败，重新注册设备", e);
+        }
+        return null;
+    }
+
+    /** Persists the MPay device so NetEase sees the same device after the app restarts. */
+    private static void saveMpayDevice(MpayDevice device) {
+        File directory = mpayDeviceDirectory;
+        if (directory == null) {
+            return;
+        }
+        try {
+            if (!directory.isDirectory() && !directory.mkdirs()) {
+                throw new IOException("无法创建网易 MPay 设备缓存目录：" + directory);
+            }
+            JsonObject object = new JsonObject();
+            object.addProperty("id", device.id);
+            object.addProperty("unique_id", device.uniqueId);
+            object.addProperty("key", device.key);
+            try (OutputStream output = new FileOutputStream(new File(directory, MPAY_DEVICE_FILE))) {
+                output.write(object.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            Logging.LOG.log(Level.WARNING, "保存网易 MPay 设备失败", e);
         }
     }
 
@@ -654,6 +721,10 @@ public final class NetEaseClient {
             throw new IOException("请输入正确的手机号");
         }
         return normalized;
+    }
+
+    public static boolean isPhoneLogin(String value) {
+        return isPhoneNumber(value);
     }
 
     private static boolean isPhoneNumber(String value) {

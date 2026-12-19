@@ -439,11 +439,26 @@ public final class NetEaseCrypto {
     }
 
     private static byte[] asciiToken(String token) {
+        if (token.length() == 32 && isHexString(token)) {
+            // The login endpoint occasionally issues the token as 32 hexadecimal characters
+            // instead of 16 ASCII characters; the reference client decodes both forms.
+            return hex(token);
+        }
         byte[] bytes = token.getBytes(StandardCharsets.US_ASCII);
         if (bytes.length != 16 || !new String(bytes, StandardCharsets.US_ASCII).equals(token)) {
             throw new IllegalArgumentException("NetEase user token must be 16 ASCII characters");
         }
         return bytes;
+    }
+
+    private static boolean isHexString(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if ((c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static byte[] xor(byte[] value, byte[] key) {
@@ -489,6 +504,11 @@ public final class NetEaseCrypto {
             builder.append(String.format("%02X", b & 0xFF));
         }
         return builder.toString();
+    }
+
+    /** Exposes the Skip32 auth id for diagnostic logging. */
+    public static int skip32AuthId(int userId) {
+        return skip32Encrypt(userId, SKIP32_KEY);
     }
 
     private static int skip32Encrypt(int value, byte[] key) {

@@ -18,6 +18,7 @@ import java.security.SecureRandom;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -41,6 +42,7 @@ public final class NetEaseProxy {
     private static final String EMPTY_MODS = "{\"mods\":[]}";
 
     private ServerSocket listener;
+    private volatile boolean authDebugLogged;
     private Target currentTarget;
     private int currentPort;
 
@@ -509,9 +511,20 @@ public final class NetEaseProxy {
                 throw new IOException("网易认证握手长度错误：" + context.length);
             }
             byte[] remoteKey = Arrays.copyOf(context, 16);
-            output.write(NetEaseCrypto.authHandshake(
+            byte[] init = NetEaseCrypto.authHandshake(
                     Integer.parseInt(rawUserId), token, context, gameVersion,
-                    launcherVersion, crcSalt, skip32));
+                    launcherVersion, crcSalt, skip32);
+            if (!authDebugLogged) {
+                authDebugLogged = true;
+                Logging.LOG.log(Level.INFO, "NetEase auth debug: userId=" + rawUserId
+                        + " authId=" + NetEaseCrypto.skip32AuthId(Integer.parseInt(rawUserId))
+                        + " skip32=" + skip32 + " tokenMd5=" + NetEaseCrypto.md5Hex(token)
+                        + " version=" + launcherVersion + " salt=" + crcSalt
+                        + " gameVersion=" + gameVersion
+                        + " context=" + Base64.getEncoder().encodeToString(context)
+                        + " init=" + Base64.getEncoder().encodeToString(init));
+            }
+            output.write(init);
             output.flush();
             byte[] status = readLeFrame(input);
             if (status.length == 0) {

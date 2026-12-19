@@ -539,7 +539,7 @@ public final class NetEaseProxy {
                         int mcVersionId = "1.7.10".equals(gameVersion) ? 1007010 : 1008009;
                         cached = NetEaseClient.fetchModsJson(
                                 new NetEaseClient.Session(target.userId, token, "", target.launcherVersion),
-                                mcVersionId, 2);
+                                mcVersionId, 2, target.serverId);
                         if (modCache != null) {
                             modCache.set(cached);
                         }

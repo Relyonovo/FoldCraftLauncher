@@ -7,6 +7,9 @@ import com.google.gson.JsonParser;
 import com.tungsten.fclcore.util.Logging;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -19,6 +22,7 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -31,11 +35,15 @@ import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
+import org.apache.commons.compress.archivers.sevenz.SevenZFile;
+
 /** Minimal X19 client for the account, server and role APIs needed by the 1.8.9 unboxed flow. */
 public final class NetEaseClient {
 
     private static final String CORE = "https://x19obtcore.nie.netease.com:8443";
     private static final String GATEWAY = "https://x19apigatewayobt.nie.netease.com";
+    private static final String MCL = "https://x19mclobt.nie.netease.com";
     private static final String MGB_SDK = "https://mgbsdk.matrix.netease.com";
     private static final String PATCH_LIST = "https://x19.update.netease.com/pl/x19_java_patchlist";
     private static final String AUTH_SERVERS = "https://x19.update.netease.com/authserver.list";
@@ -48,8 +56,14 @@ public final class NetEaseClient {
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static volatile String cachedLauncherVersion;
     private static volatile MpayDevice cachedMpayDevice;
+    private static volatile File cacheDirectory;
 
     private NetEaseClient() {
+    }
+
+    /** Root directory for the server resource-pack cache (set by the launcher before game start). */
+    public static void setCacheDirectory(File directory) {
+        cacheDirectory = directory;
     }
 
     public static final class Session {
@@ -877,7 +891,8 @@ public final class NetEaseClient {
      * the game session starts and before the Yggdrasil handshake; an empty list can make the
      * server reject the session.
      */
-    public static String fetchModsJson(Session session, int mcVersionId, int gameType) throws IOException {
+    public static String fetchModsJson(Session session, int mcVersionId, int gameType, String gameId)
+            throws IOException {
         JsonObject query = new JsonObject();
         query.addProperty("mc_version_id", mcVersionId);
         query.addProperty("game_type", gameType);
@@ -934,12 +949,178 @@ public final class NetEaseClient {
                 }
             }
         }
+        // The join-server modInfo also contains the server resource pack's .minecraft/mods jars
+        // (WtfNel ModInfoProvider step 2). The core item list alone is not enough.
+        try {
+            JsonObject packQuery = new JsonObject();
+            packQuery.addProperty("item_id", gameId);
+            packQuery.addProperty("length", 0);
+            packQuery.addProperty("offset", 0);
+            JsonObject packResponse = postSigned(MCL, "/user-item-download-v2",
+                    packQuery.toString(), session);
+            checkSuccess(packResponse, "查询服务器客户端资源");
+            JsonElement packEntity = packResponse.get("entity");
+            if (packEntity != null && packEntity.isJsonObject()) {
+                JsonElement packSubs = packEntity.getAsJsonObject().get("sub_entities");
+                if (packSubs != null && packSubs.isJsonArray()) {
+                    for (JsonElement packSub : packSubs.getAsJsonArray()) {
+                        if (!packSub.isJsonObject()) {
+                            continue;
+                        }
+                        JsonObject pack = packSub.getAsJsonObject();
+                        String resUrl = scalar(pack.get("res_url"), "");
+                        String resMd5 = scalar(pack.get("res_md5"), "");
+                        if (resUrl.isEmpty()) {
+                            continue;
+                        }
+                        List<JsonObject> serverMods = fetchServerMods(resUrl, resMd5, gameId);
+                        for (JsonObject mod : serverMods) {
+                            mods.add(mod);
+                        }
+                        Logging.LOG.log(Level.INFO, "NetEase server mods: " + serverMods.size()
+                                + " mod(s)");
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Logging.LOG.log(Level.WARNING, "NetEase server mods fetch failed: " + e.getMessage());
+        }
         JsonObject result = new JsonObject();
         result.add("mods", mods);
         String modsJson = result.toString();
         Logging.LOG.log(Level.INFO, "NetEase mods: " + mods.size() + " mod(s), "
                 + modsJson.length() + " chars");
         return modsJson;
+    }
+
+    private static List<JsonObject> fetchServerMods(String resUrl, String resMd5, String gameId)
+            throws IOException {
+        if (cacheDirectory == null) {
+            throw new IOException("服务器资源包缓存目录未设置");
+        }
+        File cacheRoot = new File(cacheDirectory, "netease-server-packs");
+        if (!cacheRoot.isDirectory() && !cacheRoot.mkdirs()) {
+            throw new IOException("无法创建服务器资源包缓存目录");
+        }
+        File packFile = new File(cacheRoot, gameId + ".7z");
+        File md5File = new File(cacheRoot, gameId + ".md5");
+        String wanted = resMd5 == null ? "" : resMd5.toLowerCase(Locale.ROOT);
+        boolean reuse = packFile.isFile() && md5File.isFile()
+                && wanted.equals(readText(md5File).trim().toLowerCase(Locale.ROOT));
+        if (!reuse) {
+            downloadServerPack(resUrl, packFile);
+            if (!wanted.isEmpty() && !wanted.equals(md5Hex(packFile))) {
+                throw new IOException("服务器资源包 MD5 不匹配");
+            }
+            writeText(md5File, wanted);
+        }
+        List<JsonObject> serverMods = new ArrayList<>();
+        try (SevenZFile zf = SevenZFile.builder().setFile(packFile).get()) {
+            SevenZArchiveEntry entry;
+            while ((entry = zf.getNextEntry()) != null) {
+                String name = entry.getName().replace('\\', '/');
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (entry.isDirectory() || !lower.contains(".minecraft/mods/")
+                        || !lower.endsWith(".jar")) {
+                    continue;
+                }
+                MessageDigest digest = MessageDigest.getInstance("MD5");
+                try (InputStream input = zf.getInputStream(entry)) {
+                    byte[] buffer = new byte[8192];
+                    int count;
+                    while ((count = input.read(buffer)) > 0) {
+                        digest.update(buffer, 0, count);
+                    }
+                }
+                String fileName = name.substring(name.lastIndexOf('/') + 1);
+                JsonObject mod = new JsonObject();
+                mod.addProperty("modPath", fileName);
+                mod.addProperty("name", "");
+                mod.addProperty("id", fileName);
+                mod.addProperty("iid", fileName.contains("@")
+                        ? fileName.substring(0, fileName.indexOf('@')) : fileName);
+                mod.addProperty("md5", hex(digest.digest()).toUpperCase(Locale.ROOT));
+                mod.addProperty("version", "");
+                serverMods.add(mod);
+            }
+        } catch (Exception e) {
+            throw new IOException("读取服务器资源包失败: " + e.getMessage(), e);
+        }
+        serverMods.sort(Comparator.comparing(o -> o.get("modPath").getAsString()));
+        return serverMods;
+    }
+
+    private static void downloadServerPack(String url, File target) throws IOException {
+        HttpURLConnection connection = null;
+        File temp = new File(target.getAbsolutePath() + ".part");
+        try {
+            connection = open(url, latestLauncherVersion(), null);
+            int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new IOException("HTTP " + code);
+            }
+            try (InputStream input = connection.getInputStream();
+                 OutputStream output = new FileOutputStream(temp)) {
+                byte[] buffer = new byte[8192];
+                int count;
+                while ((count = input.read(buffer)) > 0) {
+                    output.write(buffer, 0, count);
+                }
+            }
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
+        }
+        if (target.exists() && !target.delete()) {
+            throw new IOException("无法删除旧的服务器资源包");
+        }
+        if (!temp.renameTo(target)) {
+            throw new IOException("无法保存服务器资源包");
+        }
+    }
+
+    private static String readText(File file) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (InputStream input = new FileInputStream(file)) {
+            byte[] buffer = new byte[4096];
+            int count;
+            while ((count = input.read(buffer)) > 0) {
+                bytes.write(buffer, 0, count);
+            }
+        }
+        return new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static void writeText(File file, String text) throws IOException {
+        try (OutputStream output = new FileOutputStream(file)) {
+            output.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static String md5Hex(File file) throws IOException {
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("MD5");
+        } catch (Exception e) {
+            throw new IOException(e);
+        }
+        try (InputStream input = new FileInputStream(file)) {
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = input.read(buffer)) > 0) {
+                digest.update(buffer, 0, count);
+            }
+        }
+        return hex(digest.digest());
+    }
+
+    private static String hex(byte[] data) {
+        StringBuilder builder = new StringBuilder(data.length * 2);
+        for (byte b : data) {
+            builder.append(String.format(Locale.ROOT, "%02x", b & 0xFF));
+        }
+        return builder.toString();
     }
 
     private static List<String> extractNames(JsonObject response, String field) {

@@ -34,6 +34,7 @@ import com.mio.util.getLocalizedText
 import com.mio.util.hasStringId
 import com.mio.util.loginStageText
 import com.tungsten.fcl.FCLApp
+import com.tungsten.fclcore.auth.netease.NetEaseClient
 import com.tungsten.fcl.R
 import com.tungsten.fcl.activity.JVMActivity
 import com.tungsten.fcl.activity.MainActivity
@@ -394,6 +395,7 @@ class LauncherHelper(
             fclBridge.scaleFactor = scaleFactor
             fclBridge.controller = setting.controller
             fclBridge.gameDir = repository.getRunDirectory(selectedVersion).absolutePath
+            NetEaseClient.setCacheDirectory(File(fclBridge.gameDir))
             fclBridge.java = javaVersion.getVersion().toString()
             JVMActivity.setFCLBridge(fclBridge, MenuType.GAME)
             val bundle = Bundle()

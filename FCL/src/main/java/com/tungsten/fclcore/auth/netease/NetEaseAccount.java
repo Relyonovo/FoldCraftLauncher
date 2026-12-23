@@ -3,6 +3,8 @@ package com.tungsten.fclcore.auth.netease;
 import com.tungsten.fclcore.auth.Account;
 import com.tungsten.fclcore.auth.AuthInfo;
 import com.tungsten.fclcore.auth.AuthenticationException;
+import com.tungsten.fclcore.game.Arguments;
+import com.tungsten.fclcore.game.LaunchOptions;
 import com.tungsten.fclauncher.utils.FCLPath;
 import com.tungsten.fclcore.util.Logging;
 import com.tungsten.fclcore.util.gson.UUIDTypeAdapter;
@@ -113,6 +115,7 @@ public final class NetEaseAccount extends Account {
     public AuthInfo logIn() throws AuthenticationException {
         try {
             String address;
+            List<String> launchJvmArgs = null;
             synchronized (loginLock) {
                 long now = System.currentTimeMillis();
                 if (lastRefreshTime == 0 || now - lastRefreshTime > REFRESH_INTERVAL_MILLIS) {
@@ -167,7 +170,9 @@ public final class NetEaseAccount extends Account {
                     }
                 }
                 if ("1.21.11".equals(gameVersion)) {
-                    address = startBjdProxy();
+                    BjdProxy.Prepared prepared = startBjdProxy();
+                    address = prepared.address;
+                    launchJvmArgs = java.util.Collections.singletonList(prepared.javaAgent);
                 } else {
                     address = NetEaseProxy.get().start(new NetEaseProxy.Target(
                             session.userId, session.token, alternateToken, extraCredentials(session),
@@ -177,7 +182,7 @@ public final class NetEaseAccount extends Account {
                 }
             }
             return new NetEaseAuthInfo(roleName, uuid, UUIDTypeAdapter.fromUUID(UUID.randomUUID()),
-                    AuthInfo.USER_TYPE_MSA, "{}", address);
+                    AuthInfo.USER_TYPE_MSA, "{}", address, launchJvmArgs);
         } catch (AuthenticationException e) {
             throw e;
         } catch (IOException | RuntimeException e) {
@@ -249,7 +254,7 @@ public final class NetEaseAccount extends Account {
     }
 
     /** Starts the bundled 1.21.11 proxy process and returns its loopback address. */
-    private String startBjdProxy() throws IOException {
+    private BjdProxy.Prepared startBjdProxy() throws IOException {
         File cache = NetEaseClient.getCacheDirectory();
         File workDir = cache == null
                 ? new File(FCLPath.FILES_DIR, "netease-bjd")
@@ -261,7 +266,7 @@ public final class NetEaseAccount extends Account {
             Logging.LOG.log(Level.WARNING, "NetEase mods fetch failed, continuing with empty list", e);
         }
         try {
-            int count = NetEaseClient.extractServerMods(serverId, workDir);
+            int count = NetEaseClient.extractServerMods(serverId, cache == null ? workDir : cache);
             Logging.LOG.log(Level.INFO, "BJD proxy: extracted " + count + " server mod(s)");
         } catch (Exception e) {
             Logging.LOG.log(Level.WARNING, "BJD proxy: server pack extract failed", e);
@@ -272,7 +277,7 @@ public final class NetEaseAccount extends Account {
         } catch (Exception e) {
             Logging.LOG.log(Level.WARNING, "BJD proxy: crc salt fetch failed", e);
         }
-        return BjdProxy.start(session.userId, session.token, session.launcherVersion, serverId, serverName,
+        return BjdProxy.prepare(session.userId, session.token, session.launcherVersion, serverId, serverName,
                 serverHost, serverPort, roleName, gameVersion, mods, workDir, crcSalt);
     }
 
@@ -322,16 +327,26 @@ public final class NetEaseAccount extends Account {
 
     private static final class NetEaseAuthInfo extends AuthInfo {
         private final String proxyAddress;
+        private final List<String> launchJvmArgs;
 
         NetEaseAuthInfo(String username, UUID uuid, String accessToken, String userType, String userProperties,
-                        String proxyAddress) {
+                        String proxyAddress, List<String> launchJvmArgs) {
             super(username, uuid, accessToken, userType, userProperties);
             this.proxyAddress = proxyAddress;
+            this.launchJvmArgs = launchJvmArgs;
         }
 
         @Override
         public String getServerIpOverride() {
             return proxyAddress;
+        }
+
+        @Override
+        public Arguments getLaunchArguments(LaunchOptions options) {
+            if (launchJvmArgs == null || launchJvmArgs.isEmpty()) {
+                return null;
+            }
+            return new Arguments().addJVMArguments(launchJvmArgs);
         }
     }
 }

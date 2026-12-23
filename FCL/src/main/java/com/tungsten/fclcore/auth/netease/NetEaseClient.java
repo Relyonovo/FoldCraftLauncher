@@ -1237,6 +1237,19 @@ public final class NetEaseClient {
      */
     public static String fetchModsJson(Session session, int mcVersionId, int gameType, String gameId)
             throws IOException {
+        File modsCache = modsCacheFile(mcVersionId, gameId);
+        if (modsCache != null && modsCache.isFile()
+                && System.currentTimeMillis() - modsCache.lastModified() < 6L * 60L * 60L * 1000L) {
+            try {
+                String cached = readText(modsCache);
+                if (cached.contains("\"mods\"") && !cached.contains("\"mods\":[]")) {
+                    Logging.LOG.log(Level.INFO, "NetEase mods from disk cache: " + cached.length() + " chars");
+                    return cached;
+                }
+            } catch (Exception e) {
+                Logging.LOG.log(Level.WARNING, "NetEase mods disk cache read failed", e);
+            }
+        }
         JsonObject query = new JsonObject();
         query.addProperty("mc_version_id", mcVersionId);
         query.addProperty("game_type", gameType);
@@ -1353,7 +1366,21 @@ public final class NetEaseClient {
         String modsJson = result.toString();
         Logging.LOG.log(Level.INFO, "NetEase mods: " + mods.size() + " mod(s), "
                 + modsJson.length() + " chars");
+        if (!mods.isEmpty() && modsCache != null) {
+            try {
+                writeText(modsCache, modsJson);
+            } catch (Exception e) {
+                Logging.LOG.log(Level.WARNING, "NetEase mods disk cache write failed", e);
+            }
+        }
         return modsJson;
+    }
+
+    private static File modsCacheFile(int mcVersionId, String gameId) {
+        if (cacheDirectory == null) {
+            return null;
+        }
+        return new File(cacheDirectory, "netease-mods-" + gameId + "-" + mcVersionId + ".json");
     }
 
     private static List<JsonObject> fetchServerMods(String resUrl, String resMd5, String gameId)

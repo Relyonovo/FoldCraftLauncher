@@ -115,7 +115,6 @@ public final class NetEaseAccount extends Account {
     public AuthInfo logIn() throws AuthenticationException {
         try {
             String address;
-            List<String> launchJvmArgs = null;
             synchronized (loginLock) {
                 long now = System.currentTimeMillis();
                 if (lastRefreshTime == 0 || now - lastRefreshTime > REFRESH_INTERVAL_MILLIS) {
@@ -170,9 +169,9 @@ public final class NetEaseAccount extends Account {
                     }
                 }
                 if ("1.21.11".equals(gameVersion)) {
-                    BjdProxy.Prepared prepared = startBjdProxy();
-                    address = prepared.address;
-                    launchJvmArgs = java.util.Collections.singletonList(prepared.javaAgent);
+                    // Prepared lazily in NetEaseAuthInfo.getLaunchArguments so account-list
+                    // refreshes do not fetch mods or rewrite the proxy config.
+                    address = null;
                 } else {
                     address = NetEaseProxy.get().start(new NetEaseProxy.Target(
                             session.userId, session.token, alternateToken, extraCredentials(session),
@@ -182,7 +181,7 @@ public final class NetEaseAccount extends Account {
                 }
             }
             return new NetEaseAuthInfo(roleName, uuid, UUIDTypeAdapter.fromUUID(UUID.randomUUID()),
-                    AuthInfo.USER_TYPE_MSA, "{}", address, launchJvmArgs);
+                    AuthInfo.USER_TYPE_MSA, "{}", address, "1.21.11".equals(gameVersion), this);
         } catch (AuthenticationException e) {
             throw e;
         } catch (IOException | RuntimeException e) {
@@ -253,15 +252,17 @@ public final class NetEaseAccount extends Account {
         invalidate();
     }
 
-    /** Starts the bundled 1.21.11 proxy process and returns its loopback address. */
-    private BjdProxy.Prepared startBjdProxy() throws IOException {
+    /** Fetches the mods list, extracts mod fingerprints and writes the agent config for 1.21.11. */
+    private BjdProxy.Prepared prepareBjdProxy() throws IOException {
         File cache = NetEaseClient.getCacheDirectory();
         File workDir = cache == null
                 ? new File(FCLPath.FILES_DIR, "netease-bjd")
                 : new File(cache, "netease-bjd");
+        Logging.LOG.log(Level.INFO, "BJD proxy: preparing, cache=" + cache + ", workDir=" + workDir);
         String mods = "{\"mods\":[]}";
         try {
             mods = NetEaseClient.fetchModsJson(session, NetEaseClient.mcVersionId(gameVersion), 2, serverId);
+            Logging.LOG.log(Level.INFO, "BJD proxy: mods ready, " + mods.length() + " chars");
         } catch (Exception e) {
             Logging.LOG.log(Level.WARNING, "NetEase mods fetch failed, continuing with empty list", e);
         }
@@ -277,8 +278,10 @@ public final class NetEaseAccount extends Account {
         } catch (Exception e) {
             Logging.LOG.log(Level.WARNING, "BJD proxy: crc salt fetch failed", e);
         }
-        return BjdProxy.prepare(session.userId, session.token, session.launcherVersion, serverId, serverName,
-                serverHost, serverPort, roleName, gameVersion, mods, workDir, crcSalt);
+        BjdProxy.Prepared prepared = BjdProxy.prepare(session.userId, session.token, session.launcherVersion,
+                serverId, serverName, serverHost, serverPort, roleName, gameVersion, mods, workDir, crcSalt);
+        Logging.LOG.log(Level.INFO, "BJD proxy: agent ready at " + prepared.address);
+        return prepared;
     }
 
     @Override
@@ -326,27 +329,52 @@ public final class NetEaseAccount extends Account {
     }
 
     private static final class NetEaseAuthInfo extends AuthInfo {
-        private final String proxyAddress;
-        private final List<String> launchJvmArgs;
+        private volatile String proxyAddress;
+        private final boolean bjd;
+        private final NetEaseAccount owner;
+        private boolean prepared;
+        private String javaAgent;
 
         NetEaseAuthInfo(String username, UUID uuid, String accessToken, String userType, String userProperties,
-                        String proxyAddress, List<String> launchJvmArgs) {
+                        String proxyAddress, boolean bjd, NetEaseAccount owner) {
             super(username, uuid, accessToken, userType, userProperties);
             this.proxyAddress = proxyAddress;
-            this.launchJvmArgs = launchJvmArgs;
+            this.bjd = bjd;
+            this.owner = owner;
+        }
+
+        private synchronized void prepare() throws IOException {
+            if (!bjd || prepared) {
+                return;
+            }
+            BjdProxy.Prepared p = owner.prepareBjdProxy();
+            proxyAddress = p.address;
+            javaAgent = p.javaAgent;
+            prepared = true;
         }
 
         @Override
         public String getServerIpOverride() {
+            if (bjd && !prepared) {
+                try {
+                    prepare();
+                } catch (IOException e) {
+                    Logging.LOG.log(Level.WARNING, "BJD proxy: lazy prepare failed", e);
+                }
+            }
             return proxyAddress;
         }
 
         @Override
-        public Arguments getLaunchArguments(LaunchOptions options) {
-            if (launchJvmArgs == null || launchJvmArgs.isEmpty()) {
+        public Arguments getLaunchArguments(LaunchOptions options) throws IOException {
+            if (!bjd) {
                 return null;
             }
-            return new Arguments().addJVMArguments(launchJvmArgs);
+            prepare();
+            if (javaAgent == null || javaAgent.isEmpty()) {
+                return null;
+            }
+            return new Arguments().addJVMArguments(javaAgent);
         }
     }
 }

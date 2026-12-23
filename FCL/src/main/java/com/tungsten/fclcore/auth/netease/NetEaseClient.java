@@ -116,6 +116,17 @@ public final class NetEaseClient {
         }
         File shared = new File(workDir, ".game_cache/GameMods/" + gameId);
         File instance = new File(workDir, ".game_cache/Game/" + gameId + "/.minecraft/mods");
+        File marker = new File(workDir, ".game_cache/.mods-" + gameId + ".marker");
+        String fingerprint = pack.length() + ":" + pack.lastModified();
+        if (marker.isFile() && shared.isDirectory() && instance.isDirectory()) {
+            try {
+                String[] parts = readText(marker).trim().split(":");
+                if (parts.length >= 3 && (parts[0] + ":" + parts[1]).equals(fingerprint)) {
+                    return Integer.parseInt(parts[2]);
+                }
+            } catch (Exception ignored) {
+            }
+        }
         if (!shared.isDirectory() && !shared.mkdirs()) {
             throw new IOException("无法创建 GameMods 目录");
         }
@@ -132,6 +143,14 @@ public final class NetEaseClient {
                     continue;
                 }
                 String fileName = name.substring(name.lastIndexOf('/') + 1);
+                File targetShared = new File(shared, fileName);
+                File targetInstance = new File(instance, fileName);
+                long expected = entry.getSize();
+                if (targetShared.isFile() && targetInstance.isFile()
+                        && (expected < 0 || (targetShared.length() == expected && targetInstance.length() == expected))) {
+                    count++;
+                    continue;
+                }
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream();
                 try (InputStream input = archive.getInputStream(entry)) {
                     byte[] buffer = new byte[8192];
@@ -140,10 +159,14 @@ public final class NetEaseClient {
                         bytes.write(buffer, 0, n);
                     }
                 }
-                writeFile(new File(shared, fileName), bytes.toByteArray());
-                writeFile(new File(instance, fileName), bytes.toByteArray());
+                writeFile(targetShared, bytes.toByteArray());
+                writeFile(targetInstance, bytes.toByteArray());
                 count++;
             }
+        }
+        try {
+            writeText(marker, fingerprint + ":" + count);
+        } catch (Exception ignored) {
         }
         return count;
     }

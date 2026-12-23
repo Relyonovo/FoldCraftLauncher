@@ -224,6 +224,8 @@ class LauncherHelper(
         }
 
         enterStage("launch.state.logging_in")
+        // NetEase 1.21.11 needs the server pack cache before login (mods JSON + Heypixel fingerprint).
+        NetEaseClient.setCacheDirectory(File(repository.getRunDirectory(selectedVersion).absolutePath))
         val authInfo = logIn()
 
         enterStage("launch.state.waiting_launching")

@@ -39,13 +39,15 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
     private var busy = false
     private var smsUpPhone: String? = null
     private var smsUpContent: String? = null
+    private var selectedVersion: String = "1.8.9"
 
     private enum class Mode { SMS, PASSWORD, SAUTH, SEARCH, ROLES, CREATE_ROLE }
 
     private data class ServerSelection(
         val info: NetEaseClient.ServerInfo,
         val roles: List<String>,
-        val endpoint: NetEaseClient.Endpoint
+        val endpoint: NetEaseClient.Endpoint,
+        val version: String
     )
 
     init {
@@ -85,7 +87,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
         binding.list.adapter = null
         when (next) {
             Mode.SMS -> {
-                binding.title.text = "网易账号（1.8.9 脱盒）"
+                binding.title.text = "网易账号（脱盒）"
                 binding.status.text = "用手机号和短信验证码登录"
                 binding.input.hint = "手机号"
                 binding.input.inputType = InputType.TYPE_CLASS_TEXT
@@ -104,7 +106,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 binding.methodSwitch.text = "改用账号密码"
             }
             Mode.PASSWORD -> {
-                binding.title.text = "网易账号（1.8.9 脱盒）"
+                binding.title.text = "网易账号（脱盒）"
                 binding.status.text = "用网易手机号或邮箱密码登录"
                 binding.input.hint = "网易手机号 / 邮箱"
                 binding.input.inputType = InputType.TYPE_CLASS_TEXT
@@ -121,7 +123,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 binding.methodSwitch.text = "改用 Sauth/Cookie"
             }
             Mode.SAUTH -> {
-                binding.title.text = "网易账号（1.8.9 脱盒）"
+                binding.title.text = "网易账号（脱盒）"
                 binding.status.text = "粘贴 Sauth/Cookie 登录"
                 binding.input.hint = "粘贴 Sauth / Cookie（整段 JSON 也可以）"
                 binding.input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -135,7 +137,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
             }
             Mode.SEARCH -> {
                 binding.title.text = if (session == null) "网易账号" else "网易服务器"
-                binding.status.text = "搜索要进入的 1.8.9 服务器"
+                binding.status.text = "搜索要进入的服务器（1.21.11 / 1.8.9）"
                 binding.input.hint = "输入服务器名称"
                 binding.input.inputType = InputType.TYPE_CLASS_TEXT
                 binding.input.minLines = 1
@@ -411,8 +413,11 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 setBusy(true, "正在检查服务器版本和角色…")
                 submit({
                     val info = NetEaseClient.fetchServerInfo(current, server.id)
-                    if (info.versions.none { it.trim() == "1.8.9" }) {
-                        throw IllegalStateException("该服务器不支持 Java 1.8.9（支持：" + info.versions.joinToString(", ") + "）")
+                    val versions = info.versions.map { it.trim() }
+                    val version = when {
+                        versions.contains("1.21.11") -> "1.21.11"
+                        versions.contains("1.8.9") -> "1.8.9"
+                        else -> throw IllegalStateException("该服务器不支持 Java 1.21.11 / 1.8.9（支持：" + versions.joinToString(", ") + "）")
                     }
                     val roleList = NetEaseClient.fetchRoles(current, server.id)
                     val endpoint = try {
@@ -424,7 +429,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                             throw e
                         }
                     }
-                    ServerSelection(info, roleList, endpoint)
+                    ServerSelection(info, roleList, endpoint, version)
                 }) { result2, error2 ->
                     setBusy(false)
                     if (error2 != null || result2 == null) {
@@ -432,6 +437,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                     } else {
                         selectedInfo = result2.info
                         selectedEndpoint = result2.endpoint
+                        selectedVersion = result2.version
                         roles = result2.roles
                         if (roles.isEmpty()) {
                             showMode(Mode.CREATE_ROLE)
@@ -454,7 +460,7 @@ class NetEaseAccountDialog(context: Context) : FCLDialog(context) {
                 val endpoint = selectedEndpoint ?: return
                 try {
                     val account = NetEaseAccount(current, server.id,
-                        info.name.ifEmpty { server.name }, endpoint.host, endpoint.port, role)
+                        info.name.ifEmpty { server.name }, endpoint.host, endpoint.port, role, selectedVersion)
                     Accounts.addAccount(account)
                     Accounts.setSelectedAccount(account)
                     UIManager.instance.accountUI.loadAccounts()

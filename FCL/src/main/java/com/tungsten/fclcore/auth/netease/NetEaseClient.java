@@ -68,6 +68,92 @@ public final class NetEaseClient {
         cacheDirectory = directory;
     }
 
+    public static File getCacheDirectory() {
+        return cacheDirectory;
+    }
+
+    /** X19 mc_version_id from a Minecraft version name (e.g. 1.21.11 -> 1021011). */
+    public static int mcVersionId(String version) {
+        if (version == null) {
+            return 0;
+        }
+        String value = version.trim();
+        StringBuilder digits = new StringBuilder();
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if ((c >= '0' && c <= '9') || c == '.') {
+                digits.append(c);
+            } else {
+                break;
+            }
+        }
+        String[] parts = digits.toString().split("\\.");
+        if (parts.length < 2) {
+            return 0;
+        }
+        try {
+            int major = Integer.parseInt(parts[0]);
+            int minor = Integer.parseInt(parts[1]);
+            int patch = parts.length > 2 ? Integer.parseInt(parts[2]) : 0;
+            return major * 1000000 + minor * 1000 + patch;
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Extracts the server pack's .minecraft/mods jars into the two cache layouts the
+     * Heypixel fingerprint builder reads: .game_cache/GameMods/[gameId] and
+     * .game_cache/Game/[gameId]/.minecraft/mods. Returns the number of jars copied.
+     */
+    public static int extractServerMods(String gameId, File workDir) throws IOException {
+        if (cacheDirectory == null) {
+            throw new IOException("服务器资源包缓存目录未设置");
+        }
+        File pack = new File(new File(cacheDirectory, "netease-server-packs"), gameId + ".7z");
+        if (!pack.isFile()) {
+            return 0;
+        }
+        File shared = new File(workDir, ".game_cache/GameMods/" + gameId);
+        File instance = new File(workDir, ".game_cache/Game/" + gameId + "/.minecraft/mods");
+        if (!shared.isDirectory() && !shared.mkdirs()) {
+            throw new IOException("无法创建 GameMods 目录");
+        }
+        if (!instance.isDirectory() && !instance.mkdirs()) {
+            throw new IOException("无法创建 mods 目录");
+        }
+        int count = 0;
+        try (SevenZFile archive = SevenZFile.builder().setFile(pack).get()) {
+            SevenZArchiveEntry entry;
+            while ((entry = archive.getNextEntry()) != null) {
+                String name = entry.getName().replace('\\', '/');
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (entry.isDirectory() || !lower.contains(".minecraft/mods/") || !lower.endsWith(".jar")) {
+                    continue;
+                }
+                String fileName = name.substring(name.lastIndexOf('/') + 1);
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try (InputStream input = archive.getInputStream(entry)) {
+                    byte[] buffer = new byte[8192];
+                    int n;
+                    while ((n = input.read(buffer)) > 0) {
+                        bytes.write(buffer, 0, n);
+                    }
+                }
+                writeFile(new File(shared, fileName), bytes.toByteArray());
+                writeFile(new File(instance, fileName), bytes.toByteArray());
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static void writeFile(File file, byte[] data) throws IOException {
+        try (OutputStream output = new FileOutputStream(file)) {
+            output.write(data);
+        }
+    }
+
     /** Directory where the MPay device identity is persisted across launches. */
     public static void setMpayDeviceDirectory(File directory) {
         mpayDeviceDirectory = directory;

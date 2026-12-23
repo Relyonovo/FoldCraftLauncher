@@ -3,9 +3,11 @@ package com.tungsten.fclcore.auth.netease;
 import com.tungsten.fclcore.auth.Account;
 import com.tungsten.fclcore.auth.AuthInfo;
 import com.tungsten.fclcore.auth.AuthenticationException;
+import com.tungsten.fclauncher.utils.FCLPath;
 import com.tungsten.fclcore.util.Logging;
 import com.tungsten.fclcore.util.gson.UUIDTypeAdapter;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -30,16 +32,23 @@ public final class NetEaseAccount extends Account {
     private final String serverHost;
     private final int serverPort;
     private final String roleName;
+    private final String gameVersion;
     private final UUID uuid;
 
     public NetEaseAccount(NetEaseClient.Session session, String serverId, String serverName,
                           String serverHost, int serverPort, String roleName) {
+        this(session, serverId, serverName, serverHost, serverPort, roleName, "1.8.9");
+    }
+
+    public NetEaseAccount(NetEaseClient.Session session, String serverId, String serverName,
+                          String serverHost, int serverPort, String roleName, String gameVersion) {
         this.session = Objects.requireNonNull(session);
         this.serverId = Objects.requireNonNull(serverId);
         this.serverName = serverName == null || serverName.isEmpty() ? "网易服务器" : serverName;
         this.serverHost = Objects.requireNonNull(serverHost);
         this.serverPort = serverPort;
         this.roleName = Objects.requireNonNull(roleName);
+        this.gameVersion = gameVersion == null || gameVersion.isEmpty() ? "1.8.9" : gameVersion;
         this.uuid = UUID.nameUUIDFromBytes((session.userId + ":" + roleName).getBytes(StandardCharsets.UTF_8));
     }
 
@@ -49,6 +58,10 @@ public final class NetEaseAccount extends Account {
 
     public String getServerId() {
         return serverId;
+    }
+
+    public String getGameVersion() {
+        return gameVersion;
     }
 
     public String getServerName() {
@@ -140,11 +153,15 @@ public final class NetEaseAccount extends Account {
                         lastRefreshTime = now;
                     }
                 }
-                address = NetEaseProxy.get().start(new NetEaseProxy.Target(
-                        session.userId, session.token, alternateToken, extraCredentials(session),
-                        isHex32(session.sead) ? session.sead : "", session.aid, session.sdkUid,
-                        session.launcherVersion, serverId, serverName, serverHost, serverPort, roleName,
-                        "{\"mods\":[]}"));
+                if ("1.21.11".equals(gameVersion)) {
+                    address = startBjdProxy();
+                } else {
+                    address = NetEaseProxy.get().start(new NetEaseProxy.Target(
+                            session.userId, session.token, alternateToken, extraCredentials(session),
+                            isHex32(session.sead) ? session.sead : "", session.aid, session.sdkUid,
+                            session.launcherVersion, serverId, serverName, serverHost, serverPort, roleName,
+                            "{\"mods\":[]}"));
+                }
             }
             return new NetEaseAuthInfo(roleName, uuid, UUIDTypeAdapter.fromUUID(UUID.randomUUID()),
                     AuthInfo.USER_TYPE_MSA, "{}", address);
@@ -218,6 +235,34 @@ public final class NetEaseAccount extends Account {
         invalidate();
     }
 
+    /** Starts the bundled 1.21.11 proxy process and returns its loopback address. */
+    private String startBjdProxy() throws IOException {
+        File cache = NetEaseClient.getCacheDirectory();
+        File workDir = cache == null
+                ? new File(FCLPath.FILES_DIR, "netease-bjd")
+                : new File(cache, "netease-bjd");
+        String mods = "{\"mods\":[]}";
+        try {
+            mods = NetEaseClient.fetchModsJson(session, NetEaseClient.mcVersionId(gameVersion), 2, serverId);
+        } catch (Exception e) {
+            Logging.LOG.log(Level.WARNING, "NetEase mods fetch failed, continuing with empty list", e);
+        }
+        try {
+            int count = NetEaseClient.extractServerMods(serverId, workDir);
+            Logging.LOG.log(Level.INFO, "BJD proxy: extracted " + count + " server mod(s)");
+        } catch (Exception e) {
+            Logging.LOG.log(Level.WARNING, "BJD proxy: server pack extract failed", e);
+        }
+        String crcSalt = null;
+        try {
+            crcSalt = NetEaseClient.fetchCrcSalt();
+        } catch (Exception e) {
+            Logging.LOG.log(Level.WARNING, "BJD proxy: crc salt fetch failed", e);
+        }
+        return BjdProxy.start(session.userId, session.token, session.launcherVersion, serverId, serverName,
+                serverHost, serverPort, roleName, gameVersion, mods, workDir, crcSalt);
+    }
+
     @Override
     public AuthInfo playOffline() throws AuthenticationException {
         return logIn();
@@ -236,6 +281,7 @@ public final class NetEaseAccount extends Account {
         storage.put("serverHost", serverHost);
         storage.put("serverPort", String.valueOf(serverPort));
         storage.put("roleName", roleName);
+        storage.put("gameVersion", gameVersion);
         return storage;
     }
 

@@ -47,7 +47,9 @@ public final class NetEaseAccountFactory extends AccountFactory<NetEaseAccount> 
         }
         NetEaseClient.Session session = new NetEaseClient.Session(userId, token,
                 value(storage, "accountName"), launcherVersion, value(storage, "sauth"));
-        return new NetEaseAccount(session, serverId, serverName, serverHost, serverPort, roleName);
+        String gameVersion = value(storage, "gameVersion");
+        return new NetEaseAccount(session, serverId, serverName, serverHost, serverPort, roleName,
+                gameVersion.isEmpty() ? "1.8.9" : gameVersion);
     }
 
     private static String value(Map<Object, Object> storage, String key) {

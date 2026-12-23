@@ -511,6 +511,27 @@ public final class NetEaseCrypto {
         return skip32Encrypt(userId, SKIP32_KEY);
     }
 
+    /** Official 1.21.11 role UUID: MD5(name) with the last four bytes set to Skip32(userId). */
+    public static String roleUuid(String roleName, long userId) {
+        try {
+            byte[] uuid = MessageDigest.getInstance("MD5").digest(roleName.getBytes(StandardCharsets.UTF_8));
+            int encrypted = skip32Encrypt((int) userId, SKIP32_KEY);
+            uuid[12] = (byte) (encrypted & 0xFF);
+            uuid[13] = (byte) ((encrypted >>> 8) & 0xFF);
+            uuid[14] = (byte) ((encrypted >>> 16) & 0xFF);
+            uuid[15] = (byte) ((encrypted >>> 24) & 0xFF);
+            uuid[6] = (byte) ((uuid[6] & 0x0F) | 0x40);
+            uuid[8] = (byte) ((uuid[8] & 0x3F) | 0x80);
+            StringBuilder builder = new StringBuilder(32);
+            for (byte b : uuid) {
+                builder.append(String.format(Locale.ROOT, "%02x", b & 0xFF));
+            }
+            return builder.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException("Unable to compute the NetEase role uuid", e);
+        }
+    }
+
     private static int skip32Encrypt(int value, byte[] key) {
         int left = (value >>> 16) & 0xFFFF;
         int right = value & 0xFFFF;

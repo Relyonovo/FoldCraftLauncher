@@ -86,6 +86,12 @@ public final class BjdProxy {
                     + ", server " + serverHost + ":" + serverPort + ")");
             final Process process = builder.start();
             ByteArrayOutputStream output = new ByteArrayOutputStream();
+            FileOutputStream logStream = null;
+            try {
+                logStream = new FileOutputStream(new File(workDir, "bjd-proxy.log"), false);
+            } catch (IOException ignored) {
+            }
+            final FileOutputStream logOut = logStream;
             Thread reader = new Thread(() -> {
                 byte[] buffer = new byte[4096];
                 try (InputStream in = process.getInputStream()) {
@@ -93,10 +99,24 @@ public final class BjdProxy {
                     while ((count = in.read(buffer)) > 0) {
                         synchronized (output) {
                             output.write(buffer, 0, count);
+                            if (logOut != null) {
+                                try {
+                                    logOut.write(buffer, 0, count);
+                                    logOut.flush();
+                                } catch (IOException ignored) {
+                                }
+                            }
                             output.notifyAll();
                         }
                     }
                 } catch (IOException ignored) {
+                } finally {
+                    if (logOut != null) {
+                        try {
+                            logOut.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
                 }
             }, "bjdproxy-log");
             reader.setDaemon(true);

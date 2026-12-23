@@ -49,7 +49,20 @@ public final class NetEaseAccount extends Account {
         this.serverPort = serverPort;
         this.roleName = Objects.requireNonNull(roleName);
         this.gameVersion = gameVersion == null || gameVersion.isEmpty() ? "1.8.9" : gameVersion;
-        this.uuid = UUID.nameUUIDFromBytes((session.userId + ":" + roleName).getBytes(StandardCharsets.UTF_8));
+        this.uuid = roleUuid(session.userId, roleName, this.gameVersion);
+    }
+
+    private static UUID roleUuid(String userId, String roleName, String gameVersion) {
+        if ("1.21.11".equals(gameVersion)) {
+            try {
+                String hex = NetEaseCrypto.roleUuid(roleName, Long.parseLong(userId));
+                return new UUID(Long.parseUnsignedLong(hex.substring(0, 16), 16),
+                        Long.parseUnsignedLong(hex.substring(16), 16));
+            } catch (Exception e) {
+                Logging.LOG.log(Level.WARNING, "NetEase role uuid computation failed", e);
+            }
+        }
+        return UUID.nameUUIDFromBytes((userId + ":" + roleName).getBytes(StandardCharsets.UTF_8));
     }
 
     public NetEaseClient.Session getSession() {

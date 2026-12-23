@@ -445,6 +445,7 @@ public class DefaultLauncher {
 
     public FCLBridge launch() throws IOException, InterruptedException {
         final CommandBuilder command = generateCommandLine();
+        LOG.info("Command line generated: " + command.asList().size() + " args");
 
         List<String> rawCommandLine = command.asList();
 

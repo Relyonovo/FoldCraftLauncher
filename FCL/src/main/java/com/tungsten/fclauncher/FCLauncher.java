@@ -757,8 +757,8 @@ public class FCLauncher {
 
                 // launch
                 launch(config, bridge, task);
-            } catch (IOException e) {
-                Logging.LOG.log(Level.SEVERE, e.toString());
+            } catch (Throwable e) {
+                Logging.LOG.log(Level.SEVERE, e.toString(), e);
             }
         });
 

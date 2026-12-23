@@ -230,8 +230,10 @@ class LauncherHelper(
 
         enterStage("launch.state.waiting_launching")
         val fclBridge = prepareLaunch(repository, version, javaVersion, authInfo)
+        LOG.log(Level.INFO, "prepareLaunch done")
 
         runPreLaunchChecks(repository, fclBridge, scannedMods)
+        LOG.log(Level.INFO, "preLaunchChecks done")
         startGame(repository, version, fclBridge, javaVersion)
     }
 

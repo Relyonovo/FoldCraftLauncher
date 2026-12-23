@@ -259,13 +259,29 @@ public final class NetEaseAccount extends Account {
                 ? new File(FCLPath.FILES_DIR, "netease-bjd")
                 : new File(cache, "netease-bjd");
         Logging.LOG.log(Level.INFO, "BJD proxy: preparing, cache=" + cache + ", workDir=" + workDir);
-        String mods = "{\"mods\":[]}";
+        final NetEaseClient.Session launchSession = session;
+        final int mcVersionId = NetEaseClient.mcVersionId(gameVersion);
+        final String modsServerId = serverId;
+        final String[] modsResult = {"{\"mods\":[]}"};
+        Thread modsThread = new Thread(() -> {
+            try {
+                modsResult[0] = NetEaseClient.fetchModsJson(launchSession, mcVersionId, 2, modsServerId);
+            } catch (Exception e) {
+                Logging.LOG.log(Level.WARNING, "NetEase mods fetch failed, continuing with empty list", e);
+            }
+        }, "bjd-mods");
+        modsThread.setDaemon(true);
+        modsThread.start();
         try {
-            mods = NetEaseClient.fetchModsJson(session, NetEaseClient.mcVersionId(gameVersion), 2, serverId);
-            Logging.LOG.log(Level.INFO, "BJD proxy: mods ready, " + mods.length() + " chars");
-        } catch (Exception e) {
-            Logging.LOG.log(Level.WARNING, "NetEase mods fetch failed, continuing with empty list", e);
+            modsThread.join(45000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
+        if (modsThread.isAlive()) {
+            Logging.LOG.log(Level.WARNING, "NetEase mods fetch timed out after 45s; using empty list");
+        }
+        String mods = modsResult[0];
+        Logging.LOG.log(Level.INFO, "BJD proxy: mods ready, " + mods.length() + " chars");
         try {
             int count = NetEaseClient.extractServerMods(serverId, cache == null ? workDir : cache);
             Logging.LOG.log(Level.INFO, "BJD proxy: extracted " + count + " server mod(s)");

@@ -383,14 +383,10 @@ public final class NetEaseAccount extends Account {
 
         @Override
         public Arguments getLaunchArguments(LaunchOptions options) throws IOException {
-            if (!bjd) {
-                return null;
-            }
-            prepare();
-            if (javaAgent == null || javaAgent.isEmpty()) {
-                return null;
-            }
-            return new Arguments().addJVMArguments(javaAgent);
+            // The bundled -javaagent trips a C1 JIT crash in FCL's jre21 runtime, so the proxy
+            // runs as a separate JVM (started outside the game) for now. prepare() still writes
+            // the config and produces the loopback address used by getServerIpOverride().
+            return null;
         }
     }
 }

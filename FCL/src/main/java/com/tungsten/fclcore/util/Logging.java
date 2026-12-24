@@ -67,6 +67,14 @@ public final class Logging {
                 Files.delete(logFolder);
 
             Files.createDirectories(logFolder);
+            try {
+                Path currentLog = logFolder.resolve("fcl.log");
+                if (Files.isRegularFile(currentLog)) {
+                    Files.copy(currentLog, logFolder.resolve("fcl.log.prev"),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (Exception ignored) {
+            }
             FileHandler fileHandler = new FileHandler(logFolder.resolve("fcl.log").toAbsolutePath().toString());
             fileHandler.setLevel(Level.FINEST);
             fileHandler.setFormatter(formatter);
